@@ -162,12 +162,32 @@ def _build_workspace_entries(ts_data: list) -> list[dict]:
     return sorted(entries, key=lambda entry: str(entry["title"]).casefold())
 
 
+def _explicit_workspace_code_pattern(code: str) -> str:
+    """Match a dedicated catalogue-code clause, not a scenario word in prose."""
+    return (
+        rf"(?<![\w-])(?:in|within|from|for)\s+(?:the\s+)?{re.escape(code)}"
+        rf"(?![\w-])(?=\s*(?:[,;:.?!]|$|\b(?:study|workspace|show|give|list|compare|report|return)\b))"
+    )
+
+
+def _without_explicit_workspace_code(question: str, entry: dict | None) -> str:
+    """A catalogue-backed study code is not a region mention."""
+    code = str((entry or {}).get("code") or "")
+    if not code:
+        return question
+    return re.sub(rf"(?<![\w-]){re.escape(code)}(?![\w-])", " ", question, flags=re.I)
+
+
 def _matched_workspace(question: str, entries: list[dict]) -> dict | None:
     normalized_query = re.sub(r"[^a-z0-9]+", " ", str(question or "").casefold()).strip()
     allows_internal_code = bool(re.search(
         r"\b(?:study|workspace|results?|data\s+explorer|explainer)\b",
         normalized_query,
     ))
+    for entry in entries:
+        code = str(entry.get("code") or "")
+        if code and re.search(_explicit_workspace_code_pattern(code), str(question or ""), re.I):
+            return entry
     for entry in entries:
         values = [entry.get("title")]
         # Short internal codes such as ``net-zero`` are also ordinary query
@@ -2750,8 +2770,11 @@ def _data_query_with_scope(
                 "Choose a reported indicator with `list variables`."
             )
         entities["variable"] = reported
+    scope_question = _without_explicit_workspace_code(
+        question, _matched_workspace(question, _workspace_entries(ts_data)),
+    )
     unknown_region = entities.get("unmatched_region") or unknown_comparison_region(
-        question, distinct_values(ts_data, "region"),
+        scope_question, distinct_values(ts_data, "region"),
         distinct_values(ts_data, "modelName"), distinct_values(ts_data, "scenario"),
         distinct_values(ts_data, "variable"),
     )
@@ -3253,11 +3276,12 @@ def _data_query(
     # to an aggregate code), and must be treated as scope rather than variable
     # evidence throughout every route below.
     region_candidates = sorted(distinct_values(ts_data, "region"))
+    region_question = _without_explicit_workspace_code(question, named_workspace)
     query_region_match = forced_region or extract_region_from_query(
-        question, region_dict, region_candidates
+        region_question, region_dict, region_candidates
     )
     query_region_mentions = region_mentions_from_query(
-        question,
+        region_question,
         region_dict,
         region_candidates,
         resolved_region=query_region_match or None,
@@ -5913,7 +5937,13 @@ def format_time_series_data(
     if not visible_groups:
         place = f" in {region}" if region else ""
         period = _year_scope_text(selected_years)
-        return f"No data found for variable '{variable}'{place} for the requested period ({period})."
+        available = sorted(set(all_years), key=int)
+        note = (
+            " Reported years for this scope: " + ", ".join(available[:25])
+            + (" (additional years omitted)." if len(available) > 25 else ".")
+            if available else ""
+        )
+        return f"No data found for variable '{variable}'{place} for the requested period ({period})." + note
 
     # When one physical dimension clearly dominates, do not silently mix a
     # conflicting outlier into the same table. Unknown units are retained; a

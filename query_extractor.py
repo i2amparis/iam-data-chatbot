@@ -399,7 +399,7 @@ Return ONLY valid JSON, no other text."""
     # instead of open-ended spans, silently answering a different question. The
     # regex in `year_filters` decides these correctly every time, so it wins.
     _OPEN_ENDED_YEAR_PHRASE = re.compile(
-        r"\b(?:after|before|by|to|until|up\s+to|through|from|since)\s+(?:19|20|21|22)\d{2}\b",
+        r"\b(?:after|before|by|to|until|up\s+to|through|from|since)\s+(?:19|2\d)\d{2}\b",
         re.IGNORECASE,
     )
 

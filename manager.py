@@ -25,6 +25,7 @@ from data_utils import (
     _looks_like_plot_request,
     _variable_matches_query_signal,
     _matched_workspace,
+    _without_explicit_workspace_code,
     _workspace_entries,
     _workspace_summary,
     sanitize_variable_for_query,
@@ -58,6 +59,7 @@ from model_profiles import (
 from query_plan import ScopePatch, build_query_plan, render_scope_query
 from record_cache import distinct_values, records_by_field
 from model_aliases import (
+    build_model_alias_map,
     display_model_label,
     is_presentable_model_label,
     model_family_key,
@@ -2265,6 +2267,36 @@ class MultiAgentManager:
             reason,
         )
         return agent_name
+
+    def _explicit_unknown_data_model(self, query: str) -> str:
+        """Conservative check of dedicated, name-shaped model constraints."""
+        if not _looks_like_data_request(query):
+            return ""
+        match = re.search(
+            r"\b(?:(?:for|using|with|from)\s+(?:the\s+)?"
+            r"(?:(?:imaginary|unknown|nonexistent|non-existent)\s+)?model"
+            r"|(?:imaginary|unknown|nonexistent|non-existent)\s+model)\s+"
+            r"([A-Za-z0-9][\w.-]*(?:\s+v?\d+(?:\.\d+)*)?)",
+            query, re.I,
+        )
+        if not match:
+            return ""
+        name = match.group(1).rstrip(".")
+        if not (re.search(r"[-_.\d]", name) or re.search(r"[A-Z]", name)
+                or re.search(r"\b(?:imaginary|unknown|nonexistent|non-existent)\b", match.group(0), re.I)):
+            return ""
+        runtime = list(getattr(self.entity_extractor, "available_models", []) or [])
+        runtime.extend(str(m.get("modelName") or "") for m in self.shared_resources.get("models", []) if isinstance(m, dict))
+        runtime.extend(distinct_values(self.shared_resources.get("ts") or [], "modelName"))
+        aliases = build_model_alias_map(runtime)
+        key = normalize_model_name(name)
+        if key in aliases or name.casefold() in aliases:
+            return ""
+        for profile in find_model_profiles(name):
+            if any(normalize_model_name(str(value or "")) == key
+                   for value in [profile.get("name"), *(profile.get("aliases") or [])]):
+                return ""
+        return name
 
     def _mentions_known_model(self, query: str) -> bool:
         q = (query or "").strip().lower()
@@ -5060,6 +5092,36 @@ class MultiAgentManager:
             q_lower = query.lower()
         available_models = getattr(self.entity_extractor, "available_models", []) or []
         plan = build_query_plan(query, available_models=available_models)
+        unknown_model = self._explicit_unknown_data_model(original_user_query)
+        if unknown_model:
+            self._record_route_decision(
+                "data_query", 1.0, "deterministic", "unknown explicit data model",
+            )
+            self._conversation().response_scope_override = {}
+            return (
+                f"I couldn't find the explicitly requested model `{unknown_model}` "
+                "in the loaded IAM PARIS model catalogue. Please check the model "
+                "name or ask which models are available. No other model was substituted."
+            )
+        requested_year = plan.year_filter
+        available_years = getattr(self.entity_extractor, "available_years", []) or []
+        if (
+            _looks_like_data_request(original_user_query)
+            and requested_year.explicit and not requested_year.is_latest
+            and requested_year.start_year is not None
+            and requested_year.start_year == requested_year.end_year
+            and available_years
+            and str(requested_year.start_year) not in {str(year) for year in available_years}
+        ):
+            self._record_route_decision(
+                "data_query", 1.0, "deterministic", "unsupported explicit year",
+            )
+            self._conversation().response_scope_override = {}
+            return (
+                f"No data found for the requested year {requested_year.start_year} "
+                "in the loaded IAM PARIS catalogue. No other year was substituted. "
+                "Ask which years are available for the requested scope."
+            )
         if re.search(r"\bdownload\b", q_lower) and re.search(
             r"\b(?:data|dataset|results)\b", q_lower,
         ):
@@ -7075,7 +7137,9 @@ class MultiAgentManager:
         try:
             entities = (
                 {} if (self._is_conceptual_climate_question(query) or _looks_like_capability_question(query))
-                else self.entity_extractor.extract(query)
+                else self.entity_extractor.extract(
+                    _without_explicit_workspace_code(query, named_workspace)
+                )
             )
             self.logger.debug(f"Extracted entities: {entities}")
 
@@ -7521,11 +7585,12 @@ class MultiAgentManager:
             entities = self._repair_comparison_entities(query, entities)
             entities = self._split_named_variable_pair(original_user_query, entities)
 
-            if re.search(r"\b(world|global|globally)\b", ql):
+            region_text = _without_explicit_workspace_code(query, named_workspace).lower()
+            if re.search(r"\b(world|global|globally)\b", region_text) and not entities.get("regions"):
                 existing_region = str(entities.get("region") or "").strip()
                 # Only override when no region was resolved, or the resolved one
                 # is not literally present in the query (i.e. it was guessed).
-                if not existing_region or existing_region.lower() not in ql:
+                if not existing_region or existing_region.lower() not in region_text:
                     entities["region"] = "World"
             runtime_models = getattr(self.entity_extractor, "available_models", []) or []
             current_model = str(entities.get("model") or "").strip()

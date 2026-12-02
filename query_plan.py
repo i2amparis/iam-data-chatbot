@@ -184,8 +184,8 @@ def build_query_plan(
         and re.fullmatch(
             r"\s*(?:(?:show|plot|chart|graph)(?:\s+me)?\s+)?"
             r"(?:after|before|by|until|up\s+to|through|from|since|in|at|around|only|just)"
-            r"\s+(?:19|20|21|22)\d{2}"
-            r"(?:\s*(?:-|–|—|to|until|and)\s*(?:19|20|21|22)\d{2})?\s*[?.!]?\s*",
+            r"\s+(?:19|2\d)\d{2}"
+            r"(?:\s*(?:-|–|—|to|until|and)\s*(?:19|2\d)\d{2})?\s*[?.!]?\s*",
             q,
             flags=re.IGNORECASE,
         )
