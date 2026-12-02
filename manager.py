@@ -60,6 +60,7 @@ from model_profiles import (
 )
 from query_plan import ScopePatch, build_query_plan, render_scope_query
 from electricity_comparison import parse_electricity_comparison
+from contextual_variable import replacement_target, replacement_scope, selected_rows
 from temporal_discovery import (parse_temporal_request, catalogue_variable, hydrogen_production_variable, reported_values, choose_discrete_slice)
 from model_scenario_comparison import parse_model_scenario_comparison, select_comparable_records
 from model_aliases import curated_model_family_key
@@ -5439,6 +5440,88 @@ class MultiAgentManager:
         self._persist_last_entities(scope, response)
         return self._append_relevant_links(response, query, self.last_entities, "data_query")
 
+    def _contextual_variable_replacement_answer(self, query):
+        # Only explicit replacement language; pending choices retain precedence.
+        previous = dict(self.last_entities or {})
+        if not previous or self.clarification_context:
+            return None
+        base = previous.get("variable")
+        if not base and len(previous.get("variables") or []) == 1:
+            base = previous["variables"][0]
+        if not base or len(previous.get("variables") or []) > 1:
+            return None
+        target = replacement_target(query, base)
+        if target is None:
+            return None
+        records = self.shared_resources.get("ts") or []
+        if not records:
+            return None
+        self._record_route_decision("data_query", 1.0, "conversation_state", "explicit contextual variable replacement")
+        state = self._conversation()
+        index = records_by_field(records, "variable")
+        matches = [v for v in index if v.casefold() == target.casefold()]
+        scope = replacement_scope(previous, matches[0] if len(matches) == 1 else target)
+
+        def fail(message):
+            state.record_attempt(scope)
+            state.response_scope_override = dict(scope)
+            return message
+
+        if len(matches) != 1:
+            return fail(f"No data found for requested variable `{target}` in the loaded catalogue. No broader or previous variable was substituted.")
+        if not scope.get("workspace_code") or not (scope.get("region") or scope.get("regions")):
+            return fail("Please specify the study and region for the variable replacement. No alternative scope was substituted.")
+        def model_matches(actual, wanted):
+            return actual.casefold() == str(wanted).casefold() or display_model_label(actual).casefold() == str(wanted).casefold()
+        def scenario_matches(actual, wanted):
+            return actual.casefold() == str(wanted).casefold() or (
+                str(wanted) in SCENARIO_FAMILY_PATTERNS and scenario_in_family(actual, wanted))
+        try:
+            rows = selected_rows(index[matches[0]], scope, finite=is_finite_numeric_value,
+                                 model_matches=model_matches, scenario_matches=scenario_matches)
+        except ValueError:
+            return fail("No data found that can be verified: conflicting observations in the replacement scope.")
+        if not rows:
+            return fail(f"No data found for `{scope['variable']}` within the previous study, region, years and selected filters. No previous variable or other study was substituted.")
+        sections = [f"Changed variable to `{scope['variable']}`; retained study `{scope['workspace_code']}` and the previous geographic, temporal and explicitly selected model/scenario filters. Units and available series are resolved again for the new variable."]
+        actual_scopes = []
+        years = set()
+        raw_regions = sorted({r['region'] for r in rows})
+        for wanted in scope.get("regions") or [scope.get("region")]:
+            if not any(r.casefold() == str(wanted).casefold() for r in raw_regions):
+                sections.append(f"No data for `{wanted}` in the replacement scope.")
+        for region in raw_regions:
+            subset = [r for r in rows if r['region'] == region]
+            table = format_time_series_data(subset, scope['variable'], region,
+                                            scope.get('start_year'), scope.get('end_year'), scope['workspace_code'])
+            actual = consume_resolved_scope()
+            if not actual or not has_numeric_result_table(table):
+                return fail("No data found after validating the replacement observations.")
+            available = {int(y) for r in subset for y in r['years']}
+            years.update(available)
+            if scope.get('requested_years'):
+                wanted = scope['requested_years']
+                missing = sorted(set(wanted) - available)
+                if missing:
+                    sections.append(f"`{region}` has no reported observation for: " + ", ".join(map(str, missing)) + ".")
+                table = table.replace(f"years `{min(wanted)}-{max(wanted)}`", "years `" + ", ".join(map(str, wanted)) + "`")
+            sections.append(table)
+            actual_scopes.append(actual)
+        # Keep the new request separate from observed coverage; never inherit
+        # old result_models, unit, variable_candidates or observed year bounds.
+        actual = dict(scope)
+        actual.update(result_models=sorted({m for s in actual_scopes for m in s.get('result_models', [])}),
+                      observed_years=sorted(years))
+        units = {s.get('unit') for s in actual_scopes if s.get('unit')}
+        if units:
+            actual['unit'] = next(iter(units)) if len(units) == 1 else 'multiple'
+        if scope['all_scenarios']:
+            actual['scenarios'] = sorted({v for s in actual_scopes for v in s.get('scenarios', [])})
+        response = "\n\n".join(sections)
+        record_resolved_scope(**actual)
+        self._persist_last_entities(scope, response)
+        return self._append_relevant_links(response, query, self.last_entities, "data_query")
+
     def _route_single(
         self,
         query: str,
@@ -5524,6 +5607,9 @@ class MultiAgentManager:
         temporal = self._bounded_temporal_discovery_answer(original_user_query, context)
         if temporal is not None:
             return temporal
+        variable_replacement = self._contextual_variable_replacement_answer(original_user_query)
+        if variable_replacement is not None:
+            return variable_replacement
         # Do not let a generic contextual follow-up silently turn discrete years into a range.
         if self.last_entities.get("requested_years") and (plan.followup or self._is_generic_followup(original_user_query)):
             self._conversation().response_scope_override = {}
