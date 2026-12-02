@@ -42,6 +42,7 @@ UNIT_TEST_MODULES = [
     "test_question_handling.py",
     "test_phase0_critical_scope.py",
     "test_phase0_sprint2a.py",
+    "test_phase0_sprint2b.py",
 ]
 
 REAL_DATA_TEST_MODULES = ["test_golden_real_data.py"]

@@ -59,6 +59,7 @@ from model_profiles import (
     format_model_profile_answer,
 )
 from query_plan import ScopePatch, build_query_plan, render_scope_query
+from electricity_comparison import parse_electricity_comparison
 from record_cache import distinct_values, records_by_field
 from model_aliases import (
     build_model_alias_map,
@@ -5193,6 +5194,57 @@ class MultiAgentManager:
             self._conversation().response_scope_override = dict(edited)
         return self._append_relevant_links(response, query, edited, "data_query")
 
+    def _complete_electricity_comparison_answer(self, query, history=None, context=None):
+        # Only consume fully specified fresh requests. Contextual comparisons
+        # and additional dimensions stay in the normal conversational router.
+        if self.last_entities or self.clarification_context or (context or {}).get("last_entities"):
+            return None
+        request = parse_electricity_comparison(query)
+        if request is None:
+            return None
+        agent = getattr(self, "agents", {}).get("data_query")
+        records = self.shared_resources.get("ts") or []
+        if agent is None or not records:
+            return None
+        catalogue = {str(value).casefold(): str(value) for value in distinct_values(records, "variable") if value}
+        regions = [str(value) for value in distinct_values(records, "region") if value]
+        region = next((value for value in regions if value.casefold() == request.region.casefold()), "")
+        if not region:
+            canonical = next((name for aliases, name in REGION_ALIASES
+                              if request.region.casefold() in {alias.casefold() for alias in aliases}), None)
+            if canonical:
+                region = next((value for value in regions if regions_equivalent(value, canonical)), "")
+        if not region:
+            region = next((value for value in regions if regions_equivalent(value, request.region)), "")
+        self._record_route_decision("data_query", 1.0, "deterministic", "complete electricity variable comparison")
+        if not region:
+            self._conversation().response_scope_override = {}
+            return f"I couldn't find `{request.region}` as a region in the loaded IAM PARIS data. No other region was substituted."
+        missing = [value for value in request.variables if value.casefold() not in catalogue]
+        if missing:
+            self._conversation().response_scope_override = {}
+            return "No data found for requested variable(s): " + ", ".join(f"`{value}`" for value in missing) + ". No broader variable was substituted."
+        entities = {
+            "action": "query", "variables": [catalogue[value.casefold()] for value in request.variables],
+            "region": region, "start_year": request.year, "end_year": request.year,
+            "comparison": "variable",
+        }
+        # Pass canonical structured scope, not the ambiguous conjunction text.
+        # The comparison renderer already validates variable/region/year and
+        # selects a study by joint coverage. Original wording is used for links.
+        canonical_query = f"Show {entities['variables'][0]} and {entities['variables'][1]} for {region} in {request.year}."
+        response = agent.handle_with_entities(canonical_query, entities, history)
+        actual_scope = consume_resolved_scope()
+        if request.same_units and has_numeric_result_table(response):
+            if not actual_scope.get("unit") or actual_scope.get("unit") == "multiple":
+                self._conversation().response_scope_override = {}
+                return "No comparison returned: the reported series do not have a verified common same unit. Choose comparable units or a more specific scope."
+        if actual_scope:
+            record_resolved_scope(**actual_scope)
+        self._persist_last_entities(entities, response)
+        self._update_clarification_context("data_query", query, response, entities)
+        return self._append_relevant_links(response, query, self.last_entities, "data_query")
+
     def _route_single(
         self,
         query: str,
@@ -5269,6 +5321,9 @@ class MultiAgentManager:
         scoped_discovery = self._explicit_workspace_discovery_answer(original_user_query, plan)
         if scoped_discovery is not None:
             return scoped_discovery
+        electricity_comparison = self._complete_electricity_comparison_answer(original_user_query, history, context)
+        if electricity_comparison is not None:
+            return electricity_comparison
         previous_route = dict(getattr(self, "last_route_decision", {}) or {})
         navigation_followup = re.fullmatch(
             r"(?:and\s+)?what\s+about\s+(.+?)[?.!]?", query, re.IGNORECASE,
