@@ -26,12 +26,14 @@ from data_utils import (
     _variable_matches_query_signal,
     _matched_workspace,
     _without_explicit_workspace_code,
+    _explicit_variable_in_query,
     _workspace_entries,
     _workspace_summary,
     sanitize_variable_for_query,
 )
 from canonical_aliases import (
     SCENARIO_FAMILY_PATTERNS,
+    REGION_ALIASES,
     regions_equivalent,
     canonical_region_from_query,
     canonical_scenario_from_query,
@@ -67,7 +69,7 @@ from model_aliases import (
     resolve_model_candidates,
 )
 from utils_query import extract_region_from_query
-from year_filters import YearFilter, extract_year_filter, extract_year_range
+from year_filters import YearFilter, extract_year_filter, extract_year_range, is_finite_numeric_value
 from llm_config import ROUTER_MODEL
 from resolved_scope import (
     has_numeric_result_table,
@@ -1194,11 +1196,104 @@ class MultiAgentManager:
             f"Ask for one of these variables (e.g. `show {matched_variables[0]} for World`) to see values.",
         ])
 
+    def _explicit_workspace_discovery_answer(self, query: str, plan) -> Optional[str]:
+        """Handle a bounded, exact-variable projection inside a named study.
+
+        Only the supported discovery grammar enters this path. Unknown filters
+        in that grammar trigger clarification rather than a global projection.
+        The established availability renderer remains the execution path.
+        """
+        if plan.intent != "availability" or plan.output_mode == "plot":
+            return None
+        records = self.shared_resources.get("ts") or []
+        if not records:
+            return None
+        entry = _matched_workspace(query, _workspace_entries(records))
+        if not entry:
+            return None
+        code = str(entry.get("code") or "")
+        # Remove the whole dedicated code clause, not merely the code token.
+        # "For eu-headed" must not contribute the geography EU.
+        cleaned, count = re.subn(
+            rf"(?<![\w-])(?:in|within|from|for)\s+(?:the\s+)?{re.escape(code)}"
+            r"(?![\w-])(?:\s+(?:study|workspace))?\s*[,;]?",
+            " ", query, flags=re.I,
+        )
+        if not count:
+            return None  # Public-title and other forms retain the existing route.
+        cleaned = cleaned.strip(" ,;?.!")
+        available_variables = set(getattr(self.entity_extractor, "available_variables", []) or [])
+        if not available_variables:
+            available_variables = set(distinct_values(records, "variable"))
+        variable = _explicit_variable_in_query(cleaned, available_variables)
+        if not variable:
+            return None
+        prefix = re.match(
+            r"^(?:list|which|what|show)\s+(?:available\s+)?"
+            r"(regions|countries|models|scenarios)\b\s*"
+            r"(?:with\s+data\s+for|publish(?:es)?|report(?:s)?|provide(?:s)?|"
+            r"have\s+data\s+for|cover(?:s)?)\s+",
+            cleaned, flags=re.I,
+        )
+        if not prefix:
+            return None
+        target = {"regions": "region", "countries": "region", "models": "model", "scenarios": "scenario"}[prefix.group(1).casefold()]
+        exact = re.match(rf"`?{re.escape(variable)}`?(?![\w|])", cleaned[prefix.end():], flags=re.I)
+        if not exact:
+            return None
+        tail = cleaned[prefix.end() + exact.end():].strip()
+        scope: Dict[str, Any] = {"action": "query", "workspace_code": code, "variable": variable}
+        # Support point-year filters. Range and compound filters must not be
+        # silently dropped; clarify them until the broader parser is migrated.
+        year = re.search(r"\b(?:in|for|at)\s+((?:19|2\d)\d{2})\s*$", tail, flags=re.I)
+        if year:
+            scope["start_year"] = scope["end_year"] = int(year.group(1))
+            tail = tail[:year.start()].strip()
+        self._record_route_decision("data_query", 1.0, "deterministic", "explicit workspace availability")
+        self.clarification_context = None
+        self._conversation().response_scope_override = dict(scope)
+        if tail:
+            place = re.fullmatch(r"(?:for|in)\s+(.+)", tail, flags=re.I)
+            if target == "region" or not place:
+                return (f"Please specify the remaining filters for study `{code}` separately. "
+                        "I did not broaden the request to other studies.")
+            label = place.group(1).strip()
+            regions = getattr(self.entity_extractor, "available_regions", []) or distinct_values(records, "region")
+            # Resolve the isolated phrase, not the complete data request.
+            region = next((str(value) for value in regions if str(value).casefold() == label.casefold()), "")
+            if not region:
+                def normalize(value):
+                    return re.sub(r"[^a-z0-9]+", " ", str(value).casefold()).strip()
+                if any(normalize(label) == normalize(alias)
+                       for aliases, _canonical in REGION_ALIASES for alias in aliases):
+                    region = canonical_region_from_query(label, regions) or ""
+                    # A canonical alias may not exist in this runtime.
+                    if region and not any(regions_equivalent(region, value) for value in regions):
+                        region = ""
+            # Require positive catalogue evidence for every supported place.
+            if not region or re.search(r"\b(?:and|or|under|from|with|between|after|before|until)\b", label, re.I):
+                return (f"Please clarify the region/filter `{label}` in study `{code}`. "
+                        "I did not substitute another region or study.")
+            scope["region"] = region
+        self._conversation().response_scope_override = dict(scope)
+        result = self._scoped_availability_answer(cleaned, (target,), scope, strict_workspace=True)
+        if result is None:
+            return f"No data found for `{variable}` in study `{code}` for the requested scope."
+        # Availability is a valid new context, not a numeric result. Projected
+        # values must not be confused with filters chosen by the user.
+        if " (0):** none" in result:
+            self._conversation().record_attempt(scope)
+        else:
+            self.last_entities = dict(scope)
+        return self._append_relevant_links(result, query, scope, "data_query")
+
     def _scoped_availability_answer(
         self,
         query: str,
         targets: tuple[str, ...],
         scope: Optional[Dict[str, Any]] = None,
+        *,
+        strict_workspace: bool = False,
     ) -> Optional[str]:
         """Project requested dimensions from the runtime availability matrix.
 
@@ -1208,17 +1303,18 @@ class MultiAgentManager:
         pronouns reuse the exact prior variable scope.
         """
         metadata = self.shared_resources.get("metadata")
-        if metadata is None:
+        entities = dict(scope or {})
+        workspace = str(entities.get("workspace_code") or "") if strict_workspace else ""
+        if metadata is None and not workspace:
             return None
 
-        entities = dict(scope or {})
         all_variables = sorted(getattr(metadata, "all_variables", set()) or [])
         carried_variable = str(entities.get("variable") or "").strip()
         explicit_variable = (
             self._match_catalog_value_from_text(query, all_variables)
             or preferred_variable_from_query(query, all_variables)
         )
-        variable = explicit_variable or carried_variable
+        variable = carried_variable if workspace else (explicit_variable or carried_variable)
         if not variable and not carried_variable:
             if any(_looks_like_category_list_request(query, category)
                    for category in ("models", "variables", "regions", "scenarios", "workspaces")):
@@ -1229,8 +1325,10 @@ class MultiAgentManager:
             variable = sanitize_variable_for_query(extracted.get("variable"), query)
         if not variable:
             return None
-        info = metadata.get_available_for_variable(variable)
-        resolved = info.get("variable")
+        # The global availability matrix does not preserve workspace identity.
+        # For a bounded study use the requested variable and actual records.
+        info = metadata.get_available_for_variable(variable) if metadata is not None and not workspace else {}
+        resolved = variable if workspace else info.get("variable")
         if not resolved:
             return None
 
@@ -1244,7 +1342,24 @@ class MultiAgentManager:
         rows: List[Dict[str, Any]] = []
         matrix = getattr(metadata, "availability_matrix", {}) or {}
         region_map = matrix.get(resolved, {}) if isinstance(matrix, dict) else {}
-        if isinstance(region_map, dict) and region_map:
+        if workspace:
+            for record in records_by_field(self.shared_resources.get("ts") or [], "workspace_code").get(workspace, []):
+                if record.get("variable") != resolved:
+                    continue
+                years = {int(key) for key, value in record.items()
+                         if str(key).isdigit() and len(str(key)) == 4 and is_finite_numeric_value(value)}
+                if isinstance(record.get("years"), dict):
+                    years.update(int(key) for key, value in record["years"].items()
+                                 if str(key).isdigit() and len(str(key)) == 4 and is_finite_numeric_value(value))
+                if years:
+                    rows.append({
+                        "region": str(record.get("region") or ""),
+                        "scenario": str(record.get("scenario") or ""),
+                        "model": str(record.get("modelName") or record.get("model") or ""),
+                        "years": years,
+                        "unit": str(record.get("unit") or ""),
+                    })
+        elif isinstance(region_map, dict) and region_map:
             for region, scenario_map in region_map.items():
                 for scenario, model_map in (scenario_map or {}).items():
                     for model, years in (model_map or {}).items():
@@ -1305,6 +1420,11 @@ class MultiAgentManager:
             "scenario": (explicit_scenarios or _scope_values("scenario", "scenarios")),
             "model": (mentioned_models or _scope_values("model", "models")),
         }
+        if workspace:
+            # The explicit-study route has already resolved the filters against
+            # the full catalogue. Do not infer new filters from study-only rows.
+            filters = {dimension: _scope_values(dimension, dimension + "s")
+                       for dimension in ("region", "scenario", "model")}
         # A requested dimension is projected, never constrained by stale state.
         for target in requested:
             filters[target] = []
@@ -1327,6 +1447,8 @@ class MultiAgentManager:
         def _matches(dimension: str, actual: str, expected: str) -> bool:
             if actual.casefold() == expected.casefold():
                 return True
+            if workspace and dimension == "region":
+                return regions_equivalent(actual, expected)
             return dimension == "scenario" and scenario_in_family(actual, expected)
 
         def _row_matches(row: Dict[str, Any]) -> bool:
@@ -1370,14 +1492,21 @@ class MultiAgentManager:
 
         labels = {"region": "Regions", "scenario": "Scenarios", "model": "Models"}
         lines = [f"### Availability for {resolved}", ""]
+        if workspace:
+            lines.extend([f"Study: `{workspace}`.", ""])
         for target in requested:
             title = labels[target]
             values = projected.get(target, [])
+            if workspace and target == "model":
+                values = sorted({display_model_label(value) for value in values}, key=str.casefold)
             sample = values[:20]
             suffix = f" … and {len(values) - len(sample)} more" if len(values) > len(sample) else ""
             lines.append(f"**{title} ({len(values)}):** " + (", ".join(sample) if sample else "none") + suffix)
             lines.append("")
         unit = info.get("unit")
+        if workspace:
+            units = sorted({row["unit"] for row in eligible_rows if row.get("unit")})
+            unit = units[0] if len(units) == 1 else ("multiple" if units else "")
         if unit:
             lines.append(f"Recorded unit: `{unit}`.")
         return "\n".join(lines).strip()
@@ -5137,6 +5266,9 @@ class MultiAgentManager:
                 response + "\n\nI do not have a verified direct file-download URL. "
                 "Open the Results page and select the study whose data you need."
             )
+        scoped_discovery = self._explicit_workspace_discovery_answer(original_user_query, plan)
+        if scoped_discovery is not None:
+            return scoped_discovery
         previous_route = dict(getattr(self, "last_route_decision", {}) or {})
         navigation_followup = re.fullmatch(
             r"(?:and\s+)?what\s+about\s+(.+?)[?.!]?", query, re.IGNORECASE,

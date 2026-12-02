@@ -1053,7 +1053,15 @@ def unknown_comparison_region(question: str, regions, models=(), scenarios=(), v
     clause = re.search(r"\b(?:for|in|between)\s+(.+)", str(question), re.I)
     if not clause:
         return None
-    location_text = re.split(r"\b(?:under|scenario)\b", clause.group(1), flags=re.I)[0]
+    # A comma may introduce the actual request rather than another place:
+    # "For India, show ..." is not a two-region comparison. Preserve real
+    # comma-separated locations, including unknown ones, before that boundary.
+    location_text = re.split(
+        r",\s*(?=(?:show|give|display|list|compare|retrieve|provide|fetch|report|plot|"
+        r"chart|graph|return|calculate)\b|for\s+(?:one|each|all|both|a)\s+models?\b)",
+        clause.group(1), maxsplit=1, flags=re.I,
+    )[0]
+    location_text = re.split(r"\b(?:under|scenario)\b", location_text, flags=re.I)[0]
     location_text = re.split(
         r"\b(?:in|at|from|after|before|by)\s+(?:19|20|21|22)\d{2}\b",
         location_text,
