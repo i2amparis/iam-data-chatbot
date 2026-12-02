@@ -44,6 +44,7 @@ UNIT_TEST_MODULES = [
     "test_phase0_sprint2a.py",
     "test_phase0_sprint2b.py",
     "test_phase0_sprint2c.py",
+    "test_phase0_sprint2d.py",
 ]
 
 REAL_DATA_TEST_MODULES = ["test_golden_real_data.py"]

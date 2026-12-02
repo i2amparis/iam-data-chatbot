@@ -884,6 +884,11 @@ def _build_data_provenance(
         if str(value or "").strip() and str(value or "").strip().lower() != "multiple"
     }
 
+    if entities.get("requested_years"):
+        selected_filters["requested_years"] = list(entities["requested_years"])
+        selected_filters["years"] = ", ".join(map(str, entities["requested_years"]))
+    if entities.get("reported_only"):
+        selected_filters["reported_only"] = True
     count_scope = dict(selected_filters)
     if entities.get("start_year") is not None:
         count_scope["start_year"] = entities.get("start_year")
@@ -904,7 +909,7 @@ def _build_data_provenance(
     comparable_fields = (
         "workspace_code", "variable", "variables", "region", "regions",
         "scenario", "scenarios", "model", "models", "years",
-        "start_year", "end_year", "unit",
+        "start_year", "end_year", "unit", "requested_years", "reported_only",
     )
     prior_scope = {
         key: prior_scope.get(key)
@@ -1411,9 +1416,11 @@ def _count_matching_records(
     year_numbers = [int(value) for value in re.findall(r"\b(?:19|20|21)\d{2}\b", years_text)]
     start_bound = entities.get("start_year")
     end_bound = entities.get("end_year")
-    latest_requested = is_latest_year_filter(start_bound, end_bound) or (
+    exact_years = {int(y) for y in (entities.get("requested_years") or [])}
+    reported_only = bool(entities.get("reported_only"))
+    latest_requested = not exact_years and (is_latest_year_filter(start_bound, end_bound) or (
         start_bound is None and end_bound is None and "latest" in years_text.casefold()
-    )
+    ))
     if start_bound is None and end_bound is None and year_numbers:
         lowered_years = years_text.casefold()
         if re.search(r"\b(?:until|through|up to|before)\b", lowered_years):
@@ -1431,6 +1438,10 @@ def _count_matching_records(
         active_scope["years"] = (start_bound, end_bound)
     if unit:
         active_scope["unit"] = unit
+    if exact_years:
+        active_scope["requested_years"] = exact_years
+    if reported_only:
+        active_scope["reported_only"] = True
     if not active_scope:
         return None
 
@@ -1467,6 +1478,15 @@ def _count_matching_records(
 
     def _has_value_in_period(record: Dict[str, Any]) -> bool:
         values = _year_values(record)
+        if exact_years or reported_only:
+            from temporal_discovery import reported_values
+            try:
+                reported = reported_values(record, is_finite_numeric_value)
+            except ValueError:
+                return False
+            if exact_years:
+                return any(str(year) in reported for year in exact_years)
+            return bool(record.get("workspace_code")) and bool(reported)
         if latest_requested:
             year = latest_by_table.get((record.get("variable"), record.get("region")))
             return year is not None and is_finite_numeric_value(values.get(year))
@@ -1629,9 +1649,21 @@ def _sanitize_model_presentation_text(value: object) -> str:
 
     text = re.sub(rf"(\bmodel(?:s)?\s+`)({numeric})(`)", _label, text, flags=re.IGNORECASE)
     text = re.sub(rf"(\*\*)({numeric})(\s+-\s+[^*]+\*\*)", _label, text)
-    if re.search(r"(?im)^\|\s*Model\s*\|", text):
-        text = re.sub(rf"(?m)^(\|\s*)({numeric})(\s*\|)", _label, text)
-    return text
+    # Each Markdown table owns its column schema. A Model table elsewhere
+    # in the answer must never cause years in a detailed table to be relabelled.
+    in_model_table = False
+    lines = text.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        if not line.lstrip().startswith("|"):
+            in_model_table = False
+        elif index + 1 < len(lines) and re.fullmatch(
+            r"\s*\|(?:\s*:?-{2,}:?\s*\|)+\s*", lines[index + 1],
+        ):
+            # The next Markdown separator identifies a new table header.
+            in_model_table = bool(re.match(r"^\s*\|\s*Model\s*\|", line, flags=re.IGNORECASE))
+        elif in_model_table:
+            lines[index] = re.sub(rf"^(\s*\|\s*)({numeric})(\s*\|)", _label, line)
+    return "".join(lines)
 
 
 def _split_answer_payload(answer: str) -> tuple[str, str, str, List[str]]:
