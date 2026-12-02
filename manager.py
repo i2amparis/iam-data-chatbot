@@ -60,6 +60,9 @@ from model_profiles import (
 )
 from query_plan import ScopePatch, build_query_plan, render_scope_query
 from electricity_comparison import parse_electricity_comparison
+from model_scenario_comparison import parse_model_scenario_comparison, select_comparable_records
+from model_aliases import curated_model_family_key
+from data_utils import format_time_series_data
 from record_cache import distinct_values, records_by_field
 from model_aliases import (
     build_model_alias_map,
@@ -5245,6 +5248,60 @@ class MultiAgentManager:
         self._update_clarification_context("data_query", query, response, entities)
         return self._append_relevant_links(response, query, self.last_entities, "data_query")
 
+    def _bounded_model_scenario_comparison_answer(self, query, context=None):
+        # Do not intercept follow-ups or pending choices. The parser accepts
+        # only complete CO2 requests with one region and one projection year.
+        if self.last_entities or self.clarification_context or (context or {}).get("last_entities"):
+            return None
+        request = parse_model_scenario_comparison(query)
+        if request is None:
+            return None
+        records = self.shared_resources.get("ts") or []
+        if not records or getattr(self, "agents", {}).get("data_query") is None:
+            return None
+        def region_matches(actual, label):
+            canonical = next((name for aliases, name in REGION_ALIASES
+                              if label.casefold() in {a.casefold() for a in aliases}), label)
+            return actual.casefold() == label.casefold() or regions_equivalent(actual, canonical)
+        selection = select_comparable_records(
+            request, records_by_field(records, "variable").get("Emissions|CO2", []),
+            region_matches=region_matches, family_key=curated_model_family_key,
+            scenario_member=lambda code, family: code.casefold() == family.casefold() or scenario_in_family(code, family),
+            finite=is_finite_numeric_value, presentable=is_presentable_model_label,
+        )
+        self._record_route_decision("data_query", 1.0, "deterministic", "bounded model/scenario comparison")
+        if not selection.rows:
+            self._conversation().response_scope_override = {}
+            return selection.message
+        raw_models = sorted({str(r["modelName"]) for r in selection.rows})
+        displayed = [display_model_label(m) for m in raw_models]
+        if len(set(displayed)) != len(raw_models):
+            self._conversation().response_scope_override = {}
+            return "No comparable data found: distinct source model labels share a display name. Choose unambiguous model versions."
+        dimension = "model" if request.kind in {"model", "variants"} else "scenario"
+        scenarios = sorted({str(r["scenario"]) for r in selection.rows})
+        entities = {"action": "query", "variable": "Emissions|CO2", "region": selection.region,
+                    "workspace_code": selection.workspace, "start_year": request.year,
+                    "end_year": request.year, "comparison": dimension, "scenarios": scenarios,
+                    "all_scenarios": False}
+        if len(raw_models) == 1:
+            entities["model"] = raw_models[0]
+        elif request.kind in {"model", "variants"}:
+            entities["models"] = raw_models
+        table = format_time_series_data(selection.rows, "Emissions|CO2", selection.region,
+                                        request.year, request.year, selection.workspace)
+        actual = consume_resolved_scope()
+        if not actual or not has_numeric_result_table(table):
+            self._conversation().response_scope_override = {}
+            return "No comparable data found after validating the selected observations."
+        actual["comparison"] = dimension
+        actual["all_scenarios"] = False
+        record_resolved_scope(**actual)
+        response = selection.message + "\n\n" + table
+        self._persist_last_entities(entities, response)
+        self._update_clarification_context("data_query", query, response, entities)
+        return self._append_relevant_links(response, query, self.last_entities, "data_query")
+
     def _route_single(
         self,
         query: str,
@@ -5324,6 +5381,9 @@ class MultiAgentManager:
         electricity_comparison = self._complete_electricity_comparison_answer(original_user_query, history, context)
         if electricity_comparison is not None:
             return electricity_comparison
+        bounded_comparison = self._bounded_model_scenario_comparison_answer(original_user_query, context)
+        if bounded_comparison is not None:
+            return bounded_comparison
         previous_route = dict(getattr(self, "last_route_decision", {}) or {})
         navigation_followup = re.fullmatch(
             r"(?:and\s+)?what\s+about\s+(.+?)[?.!]?", query, re.IGNORECASE,
