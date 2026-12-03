@@ -62,6 +62,7 @@ from query_plan import ScopePatch, build_query_plan, render_scope_query
 from electricity_comparison import parse_electricity_comparison
 from contextual_variable import replacement_target, replacement_scope, selected_rows
 from contextual_year import parse_temporal_edit, temporal_scope, temporal_description
+from contextual_dimensions import (DimensionEdit, readout_kind, parse_dimension_edit, dimension_scope, filter_description)
 from temporal_discovery import (parse_temporal_request, catalogue_variable, hydrogen_production_variable, reported_values, choose_discrete_slice)
 from model_scenario_comparison import parse_model_scenario_comparison, select_comparable_records
 from model_aliases import curated_model_family_key
@@ -5476,7 +5477,79 @@ class MultiAgentManager:
             return str(exc)
         return self._render_contextual_scope(query, scope, temporal_kind=edit.kind)
 
-    def _render_contextual_scope(self, query, scope, *, temporal_kind=None):
+    def _contextual_dimensions_answer(self, query):
+        previous = dict(self.last_entities or {})
+        if (self.clarification_context or not previous.get('variable')
+                or len(previous.get('variables') or []) > 1
+                or not previous.get('workspace_code')
+                or not (previous.get('region') or previous.get('regions'))
+                or not previous.get('result_models')):
+            return None
+        kind = readout_kind(query)
+        if not kind and not re.match(r'^\s*(?:(?:now|please|and)\s+)*(?:only|just|use|show|switch|change|also|include|add|compare|all)\b', query, re.I):
+            return None
+        records = self.shared_resources.get('ts') or []
+        if not records:
+            return None
+        index = records_by_field(records, 'variable')
+        rows = index.get(previous['variable'], [])
+        if not rows:
+            return None
+        state = self._conversation()
+        if kind == 'used':
+            names = sorted(set(previous['result_models']))
+            state.response_scope_override = {}
+            self._record_route_decision('data_query', 1.0, 'conversation_state', 'models of previous successful result')
+            return 'The latest successful data result includes these models: ' + ', '.join(f'`{v}`' for v in names) + '.'
+        if kind == 'availability':
+            scope = dimension_scope(previous, DimensionEdit('model', 'clear'))
+            # Project models, not numbers; retain every other requested filter.
+            self._record_route_decision('data_query', 1.0, 'conversation_state', 'contextual model availability')
+            try:
+                selected = selected_rows(rows, scope, finite=is_finite_numeric_value,
+                                         model_matches=self._contextual_model_matches,
+                                         scenario_matches=self._contextual_scenario_matches)
+            except ValueError:
+                state.response_scope_override = {}
+                return 'No model availability could be verified because source observations conflict.'
+            names = sorted({display_model_label(r['modelName']) for r in selected
+                            if is_presentable_model_label(r['modelName'])})
+            scope['available_models'] = names
+            scope['reported_only'] = True
+            state.response_scope_override = scope
+            if not names:
+                return 'No models report finite observations within the retained variable, study, region, years and scenario filters.'
+            return (f'Models reporting `{scope["variable"]}` in the retained study, region, years and scenario filters '
+                    '(without restricting the model selection): ' + ', '.join(f'`{v}`' for v in names) +
+                    '. The previous numeric result has not been changed.')
+        # Resolve against exact labels from the variable catalogue and extractor,
+        # including registered display names, without scanning the full cache.
+        models = {str(r['modelName']) for r in rows if is_presentable_model_label(r.get('modelName'))}
+        models = {display_model_label(v) for v in models} | models
+        models.update(str(v) for v in (getattr(self.entity_extractor, 'available_models', []) or []) if isinstance(v, str))
+        scenarios = {str(r['scenario']) for r in rows if r.get('scenario')}
+        scenarios.update(str(v) for v in (getattr(self.entity_extractor, 'available_scenarios', []) or []) if isinstance(v, str))
+        try:
+            edit = parse_dimension_edit(query, models, scenarios)
+            if edit is None:
+                return None
+            scope = dimension_scope(previous, edit)
+        except ValueError as exc:
+            self._record_route_decision('data_query', 1.0, 'conversation_state', 'ambiguous contextual dimension edit')
+            state.response_scope_override = {}
+            return str(exc)
+        return self._render_contextual_scope(query, scope, dimension_kind=edit.dimension)
+
+    @staticmethod
+    def _contextual_model_matches(actual, wanted):
+        return actual.casefold() == str(wanted).casefold() or display_model_label(actual).casefold() == str(wanted).casefold()
+
+    @staticmethod
+    def _contextual_scenario_matches(actual, wanted):
+        return actual.casefold() == str(wanted).casefold() or (
+            str(wanted) in SCENARIO_FAMILY_PATTERNS and scenario_in_family(actual, wanted))
+
+    def _render_contextual_scope(self, query, scope, *, temporal_kind=None, dimension_kind=None):
         temporal = temporal_kind is not None
         # Shared strict selection/formatting for variable and temporal edits.
         records = self.shared_resources.get("ts") or []
@@ -5490,6 +5563,8 @@ class MultiAgentManager:
             if temporal
             else "explicit contextual variable replacement"
         )
+        if dimension_kind:
+            reason = "explicit contextual " + dimension_kind + " edit"
         self._record_route_decision("data_query", 1.0, "conversation_state", reason)
         state = self._conversation()
         index = records_by_field(records, "variable")
@@ -5506,23 +5581,24 @@ class MultiAgentManager:
             return fail(f"No data found for requested variable `{target}` in the loaded catalogue. No broader or previous variable was substituted.")
         if not scope.get("workspace_code") or not (scope.get("region") or scope.get("regions")):
             return fail("Please specify the study and region for the variable replacement. No alternative scope was substituted.")
-        def model_matches(actual, wanted):
-            return actual.casefold() == str(wanted).casefold() or display_model_label(actual).casefold() == str(wanted).casefold()
-        def scenario_matches(actual, wanted):
-            return actual.casefold() == str(wanted).casefold() or (
-                str(wanted) in SCENARIO_FAMILY_PATTERNS and scenario_in_family(actual, wanted))
+        model_matches = self._contextual_model_matches
+        scenario_matches = self._contextual_scenario_matches
         try:
             rows = selected_rows(index[matches[0]], scope, finite=is_finite_numeric_value,
                                  model_matches=model_matches, scenario_matches=scenario_matches)
         except ValueError:
             return fail("No data found that can be verified: conflicting observations in the replacement scope.")
         if not rows:
+            if dimension_kind:
+                return fail(f"No data found for requested {dimension_kind} selection {filter_description(scope, dimension_kind)} within the retained variable, study, region, years and other filters. No alternative scope was substituted.")
             if temporal:
                 return fail(f"No data found for `{scope['variable']}` at {temporal_description(scope)} within the retained study, region and selected filters. No other year or scope was substituted.")
             return fail(f"No data found for `{scope['variable']}` within the previous study, region, years and selected filters. No previous variable or other study was substituted.")
         sections = [f"Changed variable to `{scope['variable']}`; retained study `{scope['workspace_code']}` and the previous geographic, temporal and explicitly selected model/scenario filters. Units and available series are resolved again for the new variable."]
         if temporal:
             sections = [f"Changed temporal selection to {temporal_description(scope)}; retained variable `{scope['variable']}`, study `{scope['workspace_code']}`, region and explicitly selected model/scenario filters. Available series and units are resolved again."]
+        if dimension_kind:
+            sections = [f"Changed {dimension_kind} selection to {filter_description(scope, dimension_kind)}; retained variable `{scope['variable']}`, study `{scope['workspace_code']}`, region, years and the other explicit filters."]
         actual_scopes = []
         years = set()
         raw_regions = sorted({r['region'] for r in rows})
@@ -5554,8 +5630,16 @@ class MultiAgentManager:
         units = {s.get('unit') for s in actual_scopes if s.get('unit')}
         if units:
             actual['unit'] = next(iter(units)) if len(units) == 1 else 'multiple'
+        actual['result_scenarios'] = sorted({v for s in actual_scopes for v in s.get('scenarios', [])})
         if scope['all_scenarios']:
-            actual['scenarios'] = sorted({v for s in actual_scopes for v in s.get('scenarios', [])})
+            actual['scenarios'] = actual['result_scenarios']
+        if dimension_kind:
+            # A requested comparison member can be absent even when others report.
+            for dim, observed, matcher in [('model', actual['result_models'], model_matches), ('scenario', actual['result_scenarios'], scenario_matches)]:
+                wanted = scope.get(dim + 's') or ([scope[dim]] if scope.get(dim) else [])
+                missing = [v for v in wanted if not any(matcher(a, v) for a in observed)]
+                if missing:
+                    sections.append('No reported result for requested ' + dim + ' selection(s): ' + ', '.join(f'`{v}`' for v in missing) + '. Remaining series are not a complete comparison.')
         response = "\n\n".join(sections)
         record_resolved_scope(**actual)
         self._persist_last_entities(scope, response)
@@ -5652,6 +5736,9 @@ class MultiAgentManager:
         variable_replacement = self._contextual_variable_replacement_answer(original_user_query)
         if variable_replacement is not None:
             return variable_replacement
+        dimension_edit = self._contextual_dimensions_answer(original_user_query)
+        if dimension_edit is not None:
+            return dimension_edit
         # Do not let a generic contextual follow-up silently turn discrete years into a range.
         if self.last_entities.get("requested_years") and (plan.followup or self._is_generic_followup(original_user_query)):
             self._conversation().response_scope_override = {}
