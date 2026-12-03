@@ -51,6 +51,7 @@ UNIT_TEST_MODULES = [
     "test_phase0_sprint3d.py",
     "test_phase0_sprint3e_fix.py",
     "test_phase0_sprint4.py",
+    "test_phase2_discovery.py",
 ]
 
 REAL_DATA_TEST_MODULES = ["test_golden_real_data.py"]

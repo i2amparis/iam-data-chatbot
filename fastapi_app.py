@@ -48,10 +48,13 @@ from year_filters import YearFilter, is_finite_numeric_value, is_latest_year_fil
 from record_cache import cached_on_records, records_by_field
 from resolved_scope import consume_resolved_scope, has_numeric_result_table
 
-from runtime_build import source_fingerprint
+from runtime_build import source_fingerprint, discovery_source_fingerprint
+from discovery_v1 import Snapshot
+from discovery_http import register_discovery_routes
 
 # Capture the source manifest once at import, not from disk on each request.
 _SOURCE_BUILD = source_fingerprint(Path(__file__).resolve().parent)
+_DISCOVERY_BUILD = discovery_source_fingerprint(Path(__file__).resolve().parent)
 
 # Configuration
 # Startup downloads every study from the IAM PARIS API and rebuilds the
@@ -69,6 +72,7 @@ _telemetry_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="iam-
 
 # Global variables for cached data
 _cached_resources = None
+_discovery_snapshot = None
 _initialization_status = "not_started"  # not_started, initializing, ready, error
 _initialization_error = None
 _initialization_start_time = None
@@ -82,6 +86,8 @@ _sessions_lock = threading.Lock()
 # When IAM_API_KEY is set, all data endpoints require a matching X-API-Key
 # header. When unset (e.g. local dev) auth is disabled but a warning is logged.
 API_KEY = os.getenv("IAM_API_KEY", "").strip()
+# Independent, server-to-server credential; unset disables v1.
+DISCOVERY_API_KEY = os.getenv("IAM_DISCOVERY_API_KEY", "").strip()
 if not API_KEY:
     logger.warning(
         "IAM_API_KEY is not set: /query and /status are unauthenticated; "
@@ -335,7 +341,7 @@ def _build_knowledge_index(models, region_docs, variable_docs, api_key):
 
 def initialize_resources():
     """Initialize all resources once at startup with timeout protection."""
-    global _cached_resources, _initialization_status, _initialization_error, _initialization_start_time
+    global _cached_resources, _initialization_status, _initialization_error, _initialization_start_time, _discovery_snapshot
     
     if _cached_resources is not None:
         return _cached_resources
@@ -393,6 +399,15 @@ def initialize_resources():
         
         # Cache shared runtime resources
         step_started = time.time()
+        # Preserve raw source identities before build_runtime_context normalizes labels.
+        _discovery_snapshot = None
+        if DISCOVERY_API_KEY and _DISCOVERY_BUILD["complete"]:
+            try:
+                _discovery_snapshot = Snapshot.capture(
+                    ts, results_timestamp if ts_source == "current" else None,
+                )
+            except Exception:
+                logger.error("Discovery v1 snapshot unavailable; legacy startup continues.")
         _cached_resources = build_runtime_context(
             models=models,
             ts=ts,
@@ -1921,6 +1936,14 @@ app.add_middleware(
     allow_headers=["Content-Type", "X-API-Key"],
 )
 
+
+# Separate bounded executor and stateless routes. No change to /query.
+register_discovery_routes(
+    app, key=lambda: DISCOVERY_API_KEY,
+    snapshot=lambda: _discovery_snapshot if _initialization_status == "ready" and _cached_resources is not None else None,
+    build=lambda: _DISCOVERY_BUILD, rate_limit=enforce_rate_limit,
+    labeler=display_model_label,
+)
 
 @app.post('/query', response_model=QueryResponse)
 def query_chatbot(
