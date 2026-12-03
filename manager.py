@@ -5487,7 +5487,7 @@ class MultiAgentManager:
                 or not previous.get('result_models')):
             return None
         kind = readout_kind(query)
-        if not kind and not re.match(r'^\s*(?:(?:now|please|and)\s+)*(?:only|just|use|show|switch|change|also|include|add|compare|all)\b', query, re.I):
+        if not kind and not re.match(r'^\s*(?:(?:now|please|and)\s+)*(?:only|just|use|show|switch|change|also|include|add|compare|all|keep)\b', query, re.I):
             return None
         records = self.shared_resources.get('ts') or []
         if not records:

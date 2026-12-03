@@ -16,9 +16,11 @@ _FORECAST = r'(?:(?:an?|the)\s+)?forecasts?'
 
 
 def _pair(text, a, b):
-    prefix = r'(?:(?:what (?:is|are) the differences? between|difference between|explain the difference between|compare)\s+)?'
+    prefix = r'(?:(?:what (?:is|are) the (?:differences?|distinction) between|difference between|(?:(?:can|could|would) you )?explain the (?:difference|distinction) between|compare)\s+)?'
     join = r'\s+(?:and|vs\.?|versus)\s+'
-    return bool(re.fullmatch(prefix + '(?:' + a + join + b + '|' + b + join + a + ')', text, re.I))
+    direct = prefix + '(?:' + a + join + b + '|' + b + join + a + ')'
+    relative = r'how (?:is|are) (?:' + a + r' different from ' + b + '|' + b + r' different from ' + a + ')'
+    return bool(re.fullmatch(direct, text, re.I) or re.fullmatch(relative, text, re.I))
 
 
 def scientific_question_kind(query):

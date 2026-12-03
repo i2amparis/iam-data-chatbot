@@ -18,6 +18,13 @@ def parse_temporal_edit(query):
     """Full-match short temporal-only follow-ups; never swallow other filters."""
     text = re.sub(r'\s+', ' ', str(query or '').strip()).rstrip('?.!').strip()
     text = re.sub(r'^(?:(?:now|please|and)\s+)+', '', text, flags=re.I)
+    # Polite, complete temporal-only requests. Do not remove other filters.
+    m = re.fullmatch(rf'(?:(?:can|could|would) you\s+)?(?:add|include)\s+(?:(?:the\s+)?years?\s+)?({_LIST})\s+to\s+(?:this|that|the)\s+(?:comparison|selection)(?:,?\s+please)?', text, re.I)
+    if m:
+        return TemporalEdit('add', _years(m[1]))
+    m = re.fullmatch(rf'(?:(?:can|could|would) you\s+)?keep\s+only\s+(?:(?:the\s+)?years?\s+)?({_LIST})(?:\s+now)?(?:,?\s+please)?', text, re.I)
+    if m:
+        return TemporalEdit('replace', _years(m[1]))
     if re.fullmatch(r'(?:(?:show|use|give)(?: me)?\s+)?(?:the\s+)?latest(?: available)? year(?: instead)?', text, re.I):
         return TemporalEdit('latest')
     m = re.fullmatch(rf'(?:from\s+({_YEAR})\s+(?:to|through)\s+({_YEAR})|between\s+({_YEAR})\s+and\s+({_YEAR}))', text, re.I)

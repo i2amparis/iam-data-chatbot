@@ -40,6 +40,10 @@ def parse_dimension_edit(query, models, scenarios):
     m = re.fullmatch(r'(?:(?:show |use )?all (models|scenarios) again|use all (models|scenarios))', text, re.I)
     if m:
         return DimensionEdit(next(v for v in m.groups() if v).casefold()[:-1], 'clear')
+    # Recognize a polite retain-only request without broadening the label.
+    keep = re.fullmatch(r'keep\s+only\s+(.+?)(?:,?\s+please)?', text, re.I)
+    if keep:
+        text = 'only ' + keep[1].strip()
     patterns = [
         ('replace', r'(?:(?:use|show)\s+)?(?:only|just)\s+(.+?)(?:\s+instead)?'),
         ('replace', r'(?:use|switch to|change to)\s+(.+?)\s+instead'),
