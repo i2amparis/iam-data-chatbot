@@ -61,6 +61,7 @@ from model_profiles import (
 from query_plan import ScopePatch, build_query_plan, render_scope_query
 from electricity_comparison import parse_electricity_comparison
 from contextual_variable import replacement_target, replacement_scope, selected_rows
+from contextual_year import parse_temporal_edit, temporal_scope, temporal_description
 from temporal_discovery import (parse_temporal_request, catalogue_variable, hydrogen_production_variable, reported_values, choose_discrete_slice)
 from model_scenario_comparison import parse_model_scenario_comparison, select_comparable_records
 from model_aliases import curated_model_family_key
@@ -5453,14 +5454,48 @@ class MultiAgentManager:
         target = replacement_target(query, base)
         if target is None:
             return None
+        scope = replacement_scope(previous, target)
+        return self._render_contextual_scope(query, scope)
+
+    def _contextual_temporal_edit_answer(self, query):
+        edit = parse_temporal_edit(query)
+        previous = dict(self.last_entities or {})
+        if edit is None or self.clarification_context or not previous.get("variable"):
+            return None
+        if len(previous.get("variables") or []) > 1:
+            return None
+        if not previous.get("workspace_code") or not (previous.get("region") or previous.get("regions")):
+            return None
+        if not self.shared_resources.get("ts"):
+            return None
+        try:
+            scope = temporal_scope(previous, edit)
+        except ValueError as exc:
+            self._record_route_decision("data_query", 1.0, "conversation_state", "ambiguous temporal edit")
+            self._conversation().response_scope_override = {}
+            return str(exc)
+        return self._render_contextual_scope(query, scope, temporal_kind=edit.kind)
+
+    def _render_contextual_scope(self, query, scope, *, temporal_kind=None):
+        temporal = temporal_kind is not None
+        # Shared strict selection/formatting for variable and temporal edits.
         records = self.shared_resources.get("ts") or []
         if not records:
             return None
-        self._record_route_decision("data_query", 1.0, "conversation_state", "explicit contextual variable replacement")
+        target = scope["variable"]
+        reason = (
+            "year change for previous question"
+            if temporal_kind == "range"
+            else "explicit contextual temporal edit"
+            if temporal
+            else "explicit contextual variable replacement"
+        )
+        self._record_route_decision("data_query", 1.0, "conversation_state", reason)
         state = self._conversation()
         index = records_by_field(records, "variable")
         matches = [v for v in index if v.casefold() == target.casefold()]
-        scope = replacement_scope(previous, matches[0] if len(matches) == 1 else target)
+        if len(matches) == 1:
+            scope["variable"] = matches[0]
 
         def fail(message):
             state.record_attempt(scope)
@@ -5482,8 +5517,12 @@ class MultiAgentManager:
         except ValueError:
             return fail("No data found that can be verified: conflicting observations in the replacement scope.")
         if not rows:
+            if temporal:
+                return fail(f"No data found for `{scope['variable']}` at {temporal_description(scope)} within the retained study, region and selected filters. No other year or scope was substituted.")
             return fail(f"No data found for `{scope['variable']}` within the previous study, region, years and selected filters. No previous variable or other study was substituted.")
         sections = [f"Changed variable to `{scope['variable']}`; retained study `{scope['workspace_code']}` and the previous geographic, temporal and explicitly selected model/scenario filters. Units and available series are resolved again for the new variable."]
+        if temporal:
+            sections = [f"Changed temporal selection to {temporal_description(scope)}; retained variable `{scope['variable']}`, study `{scope['workspace_code']}`, region and explicitly selected model/scenario filters. Available series and units are resolved again."]
         actual_scopes = []
         years = set()
         raw_regions = sorted({r['region'] for r in rows})
@@ -5550,6 +5589,9 @@ class MultiAgentManager:
             q_lower = query.lower()
         available_models = getattr(self.entity_extractor, "available_models", []) or []
         plan = build_query_plan(query, available_models=available_models)
+        temporal_edit = self._contextual_temporal_edit_answer(original_user_query)
+        if temporal_edit is not None:
+            return temporal_edit
         unknown_model = self._explicit_unknown_data_model(original_user_query)
         if unknown_model:
             self._record_route_decision(
