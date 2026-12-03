@@ -5481,6 +5481,9 @@ def find_similar_available_variables(
         limit=3,
     )
 
+from scientific_integrity import comparable_unit, signed_percent, common_start_pairs
+
+
 def _normalize_display_unit(unit: object, variable: str = "") -> str:
     """Normalize harmless spelling variants without changing unit meaning."""
     value = re.sub(r"\s+", " ", str(unit or "").strip())
@@ -5500,7 +5503,7 @@ def _unit_dimension(unit: object) -> str:
     """
     value = _normalize_display_unit(unit).casefold()
     compact = re.sub(r"\s+", "", value)
-    if value == "n/a":
+    if not comparable_unit(value):
         return "unknown"
     if re.search(r"(?:^|[^a-z])(?:ej|pj|tj|gj|mj|kj)(?:[^a-z]|$)", value):
         return "energy"
@@ -5616,7 +5619,8 @@ def _analysis_sentence(intent: str, series: list, year: str, unit: str, subject:
             f"Only {year} is in the selected range, so a change cannot be computed; "
             "ask for a year range (for example `from 2020 to 2050`)."
         )
-    first_year = min(pair[2] for pair in pairs)
+    pairs, interval_note = common_start_pairs(pairs)
+    first_year = str(pairs[0][2])
     if intent == "phaseout":
         # Below 5% of its own starting level counts as phased out.
         done = [pair for pair in pairs if pair[1] <= 0.05 * abs(pair[0]) or pair[1] <= 0]
@@ -5625,13 +5629,13 @@ def _analysis_sentence(intent: str, series: list, year: str, unit: str, subject:
             more = f" and {len(done) - 3} more" if len(done) > 3 else ""
             return (
                 f"**By {year}, {subject} falls below 5% of its starting level in {len(done)} of "
-                f"{len(pairs)} series** ({names}{more})."
+                f"{len(pairs)} series** ({names}{more})." + interval_note
             )
         lowest = min(pairs, key=lambda pair: pair[1] / pair[0] if pair[0] else float("inf"))
         share = lowest[1] / lowest[0] * 100 if lowest[0] else 0.0
         return (
             f"**No series phases {subject} out by {year}** (below 5% of its starting level). "
-            f"The lowest is {share:.0f}% of its {lowest[2]} level ({_series_label(lowest[4], lowest[3])})."
+            f"The lowest is {share:.0f}% of its {lowest[2]} level ({_series_label(lowest[4], lowest[3])})." + interval_note
         )
     changes = sorted(
         (end - start) / abs(start) * 100 for start, end, *_rest in pairs if start
@@ -5645,11 +5649,11 @@ def _analysis_sentence(intent: str, series: list, year: str, unit: str, subject:
         falling = sum(1 for start, end, *_rest in pairs if end < start)
         return (
             f"**From {first_year} to {year}, {subject} rises in {rising} and falls in {falling} "
-            f"of {len(pairs)} series** (median change {median:+.0f}%)."
+            f"of {len(pairs)} series** (median change {signed_percent(median)})." + interval_note
         )
     return (
-        f"**Change from {first_year} to {year}:** median {median:+.0f}% across {len(changes)} series "
-        f"(range {changes[0]:+.0f}% to {changes[-1]:+.0f}%)."
+        f"**Change from {first_year} to {year}:** median {signed_percent(median)} across {len(changes)} series "
+        f"(range {signed_percent(changes[0])} to {signed_percent(changes[-1])})." + interval_note
     )
 
 
@@ -5666,7 +5670,7 @@ def _headline_summary(
     series in a reference year with the series that hold the extremes, the
     median, and for trajectories the median change since the first year.
     """
-    if not visible_groups or unit in ("", "multiple", "N/A"):
+    if not visible_groups or not comparable_unit(unit):
         return ""
     series = [
         (scenario, model, values)
@@ -5711,7 +5715,7 @@ def _headline_summary(
             start = float(own_values[first_year])
             change = ""
             if start:
-                change = f" ({(value - start) / abs(start) * 100:+.0f}%)"
+                change = f" ({signed_percent((value - start) / abs(start) * 100)})"
             return (
                 f"{variable}{place} goes from {format_number(start)} in {first_year} to "
                 f"{format_number(value)} {unit} in {year}{change} "
@@ -5749,7 +5753,7 @@ def _headline_summary(
             changes.sort()
             mid = len(changes) // 2
             median_change = changes[mid] if len(changes) % 2 else (changes[mid - 1] + changes[mid]) / 2
-            sentence += f" Median change since {first_year}: {median_change:+.0f}%."
+            sentence += f" Median change since {first_year}: {signed_percent(median_change)}."
     return sentence
 
 
@@ -6019,6 +6023,11 @@ def format_time_series_data(
         f"years `{_year_scope_text(selected_years)}`\n"
     )
     response += f"Unit: `{unit_scope}`\n\n"
+    comparable = comparable_unit(unit_scope)
+    if not comparable:
+        response += ("Note: units are mixed, missing or ambiguous; numerical comparisons, "
+                     "aggregate statistics and extrema across series are not justified. "
+                     "Source values are shown with their reported units.\n\n")
     if excluded_groups:
         excluded = ", ".join(
             f"`{model} - {scenario}` ({unit})"
@@ -6042,7 +6051,8 @@ def format_time_series_data(
             ordered_group_keys,
             visible_groups,
             display_limit,
-            _reference_year([values for _records, values in visible_groups.values()], selected_years),
+            _reference_year([values for _records, values in visible_groups.values()], selected_years)
+            if comparable else None,
         )
         displayed_count = len(displayed_keys)
         model_label = "model" if len(raw_models) == 1 else "models"
@@ -6059,6 +6069,8 @@ def format_time_series_data(
                 if shown_models == len(raw_models)
                 else f"{shown_models} of {len(raw_models)} models and the highest and lowest values included"
             )
+            if not comparable:
+                coverage = f"{shown_models} of {len(raw_models)} models represented; no cross-unit extrema selected"
             response += (
                 f"Showing {displayed_count} of {total_series} series ({coverage}), "
                 "ordered by model and scenario. "

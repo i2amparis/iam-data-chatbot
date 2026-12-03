@@ -48,6 +48,11 @@ from year_filters import YearFilter, is_finite_numeric_value, is_latest_year_fil
 from record_cache import cached_on_records, records_by_field
 from resolved_scope import consume_resolved_scope, has_numeric_result_table
 
+from runtime_build import source_fingerprint
+
+# Capture the source manifest once at import, not from disk on each request.
+_SOURCE_BUILD = source_fingerprint(Path(__file__).resolve().parent)
+
 # Configuration
 # Startup downloads every study from the IAM PARIS API and rebuilds the
 # knowledge index on CPU (293 s on the server in October 2026), so 300 s left
@@ -2045,6 +2050,7 @@ def status_check(_auth: None = Depends(require_api_key)):
             "timeout_limit": INITIALIZATION_TIMEOUT
         },
         "cache": cache_status,
+        "build": dict(_SOURCE_BUILD),
         "ready": _initialization_status == "ready" and _cached_resources is not None
     }
 
