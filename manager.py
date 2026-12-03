@@ -62,6 +62,7 @@ from query_plan import ScopePatch, build_query_plan, render_scope_query
 from electricity_comparison import parse_electricity_comparison
 from contextual_variable import replacement_target, replacement_scope, selected_rows
 from contextual_year import parse_temporal_edit, temporal_scope, temporal_description
+from scientific_routing import scientific_question_kind, scientific_answer
 from contextual_dimensions import (DimensionEdit, readout_kind, parse_dimension_edit, dimension_scope, filter_description)
 from temporal_discovery import (parse_temporal_request, catalogue_variable, hydrogen_production_variable, reported_values, choose_discrete_slice)
 from model_scenario_comparison import parse_model_scenario_comparison, select_comparable_records
@@ -5665,6 +5666,17 @@ class MultiAgentManager:
         if self.clarification_context and self.clarification_context.get("agent_type") == "data_plotting":
             self.clarification_context["agent_type"] = "data_query"
             self.clarification_context.setdefault("entities", {})["action"] = "query"
+        # Pure scientific readouts must precede data/model extraction and the
+        # discrete-year guard. Keep active, attempted and pending scope intact.
+        scientific_kind = scientific_question_kind(original_user_query)
+        if scientific_kind:
+            state = self._conversation()
+            state.response_scope_override = {}
+            self.last_links = []
+            self._record_route_decision(
+                "general_qa", 1.0, "deterministic", "bounded scientific explanation",
+            )
+            return scientific_answer(scientific_kind, state.active_scope, state.attempted_scope)
         # A bare model name ("GCAM") with no pending choice or data question
         # to refine asks about the model.
         bare_model = self._bare_model_name(query)
