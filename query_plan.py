@@ -12,6 +12,7 @@ import re
 from typing import Any, Iterable
 
 from year_filters import YearFilter, extract_year_filter
+from scientific_intent import ScientificIntent, scientific_intent
 
 
 _WORDS = {
@@ -107,6 +108,7 @@ class QueryPlan:
     scope_patch: ScopePatch = field(default_factory=ScopePatch)
     preserve_scope: bool = False
     diagnostics: dict = field(default_factory=dict)
+    scientific: ScientificIntent | None = None
 
 
 def build_query_plan(
@@ -117,6 +119,14 @@ def build_query_plan(
     q = str(query or "").strip()
     lower = q.casefold()
     models = _known_mentions(q, available_models)
+    scientific = scientific_intent(q)
+    if scientific is not None:
+        # The operation has priority over model comparison and availability.
+        # These years belong to the requested operation, not a resolved data scope.
+        years = YearFilter(scientific.start_year, scientific.end_year, explicit=True)
+        return QueryPlan(intent="scientific", output_mode="table", mentioned_models=tuple(models),
+                         start_year=scientific.start_year, end_year=scientific.end_year,
+                         year_filter=years, scientific=scientific)
 
     comparison_language = bool(re.search(
         r"\b(?:compar(?:e|ed|es|ing|ison)|contrast(?:ed|ing|s)?|"

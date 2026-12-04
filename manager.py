@@ -56,6 +56,7 @@ from model_profiles import (
     format_model_profile_answer,
 )
 from query_plan import ScopePatch, build_query_plan, render_scope_query
+from scientific_intent import scientific_intent, scientific_intent_unavailable
 from record_cache import distinct_values, records_by_field
 from model_aliases import (
     display_model_label,
@@ -5060,6 +5061,14 @@ class MultiAgentManager:
             q_lower = query.lower()
         available_models = getattr(self.entity_extractor, "available_models", []) or []
         plan = build_query_plan(query, available_models=available_models)
+        if plan.scientific is not None:
+            self.last_links = []
+            self._conversation().response_scope_override = {}
+            self._record_route_decision(
+                "scientific_pending", 1.0, "query_plan",
+                f"scientific intent recognized; calculation unavailable: {plan.scientific.operation}",
+            )
+            return scientific_intent_unavailable(plan.scientific)
         if re.search(r"\bdownload\b", q_lower) and re.search(
             r"\b(?:data|dataset|results)\b", q_lower,
         ):
@@ -7774,6 +7783,10 @@ class MultiAgentManager:
                     "I currently answer questions in English only. "
                     "Please rephrase your question in English."
                 )
+
+        # Do not split the comma-separated scope labels or direction alternatives.
+        if scientific_intent(re.sub(r"^(?:\s*you:\s*)+", "", str(query or ""), flags=re.IGNORECASE)) is not None:
+            return self._route_single(query, history, context={"last_entities": self.last_entities})
 
         subqueries = self._split_multi_intent(query)
         if len(subqueries) > 1:
