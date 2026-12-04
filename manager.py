@@ -58,6 +58,7 @@ from model_profiles import (
 from query_plan import ScopePatch, build_query_plan, render_scope_query
 from scientific_intent import scientific_intent
 from scientific_binding import Binding, scientific_request, bind_scientific, binding_message
+from scientific_calculation import calculate_scientific, calculation_message
 from record_cache import distinct_values, records_by_field
 from model_aliases import (
     display_model_label,
@@ -5055,11 +5056,13 @@ class MultiAgentManager:
             self._conversation().response_scope_override = {}
             request = scientific_request(query)
             binding = bind_scientific(request, self.shared_resources.get("ts")) if request else Binding("invalid_request")
+            calculation = calculate_scientific(request, binding) if request else None
+            status = calculation.status if calculation else binding.status
             self._record_route_decision(
-                "scientific_pending", 1.0, "deterministic",
-                f"scientific intent recognized; exact binding: {binding.status}; calculation unavailable: {intent.operation}",
+                "scientific_calculation" if status == "ok" else "scientific_pending", 1.0, "deterministic",
+                f"scientific intent recognized; exact binding: {binding.status}; calculation: {status}; operation: {intent.operation}",
             )
-            return binding_message(intent, binding)
+            return calculation_message(request, binding, calculation) if request and calculation else binding_message(intent, binding)
         # Restored sessions can contain a choice issued by the former plot
         # route. Resolve that choice through the numeric-data agent as well.
         if self.clarification_context and self.clarification_context.get("agent_type") == "data_plotting":
