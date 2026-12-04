@@ -56,7 +56,8 @@ from model_profiles import (
     format_model_profile_answer,
 )
 from query_plan import ScopePatch, build_query_plan, render_scope_query
-from scientific_intent import scientific_intent, scientific_intent_unavailable
+from scientific_intent import scientific_intent
+from scientific_binding import Binding, scientific_request, bind_scientific, binding_message
 from record_cache import distinct_values, records_by_field
 from model_aliases import (
     display_model_label,
@@ -5048,6 +5049,17 @@ class MultiAgentManager:
         self._conversation().response_scope_override = None
         original_user_query = query
         q_lower = query.strip().lower()
+        intent = scientific_intent(query)
+        if intent is not None:
+            self.last_links = []
+            self._conversation().response_scope_override = {}
+            request = scientific_request(query)
+            binding = bind_scientific(request, self.shared_resources.get("ts")) if request else Binding("invalid_request")
+            self._record_route_decision(
+                "scientific_pending", 1.0, "deterministic",
+                f"scientific intent recognized; exact binding: {binding.status}; calculation unavailable: {intent.operation}",
+            )
+            return binding_message(intent, binding)
         # Restored sessions can contain a choice issued by the former plot
         # route. Resolve that choice through the numeric-data agent as well.
         if self.clarification_context and self.clarification_context.get("agent_type") == "data_plotting":
@@ -5061,14 +5073,6 @@ class MultiAgentManager:
             q_lower = query.lower()
         available_models = getattr(self.entity_extractor, "available_models", []) or []
         plan = build_query_plan(query, available_models=available_models)
-        if plan.scientific is not None:
-            self.last_links = []
-            self._conversation().response_scope_override = {}
-            self._record_route_decision(
-                "scientific_pending", 1.0, "query_plan",
-                f"scientific intent recognized; calculation unavailable: {plan.scientific.operation}",
-            )
-            return scientific_intent_unavailable(plan.scientific)
         if re.search(r"\bdownload\b", q_lower) and re.search(
             r"\b(?:data|dataset|results)\b", q_lower,
         ):
@@ -7769,6 +7773,10 @@ class MultiAgentManager:
         self.current_turn = self.turn_counter
         consume_resolved_scope()  # drop any stale scope from a previous turn
 
+        # Preserve literal source labels: neither translate nor split recognized scientific requests.
+        if scientific_intent(re.sub(r"^(?:\s*you:\s*)+", "", str(query or ""), flags=re.IGNORECASE)) is not None:
+            return self._route_single(query, history, context={"last_entities": self.last_entities})
+
         # Greek queries: the normalizer/heuristics only understand English, so
         # translate first instead of silently mis-routing a garbled query.
         if self._GREEK_CHARS.search(str(query or "")):
@@ -7783,10 +7791,6 @@ class MultiAgentManager:
                     "I currently answer questions in English only. "
                     "Please rephrase your question in English."
                 )
-
-        # Do not split the comma-separated scope labels or direction alternatives.
-        if scientific_intent(re.sub(r"^(?:\s*you:\s*)+", "", str(query or ""), flags=re.IGNORECASE)) is not None:
-            return self._route_single(query, history, context={"last_entities": self.last_entities})
 
         subqueries = self._split_multi_intent(query)
         if len(subqueries) > 1:
