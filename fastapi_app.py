@@ -508,6 +508,12 @@ def _manager_response_entities(manager: Any) -> Dict[str, Any]:
 
 def _manager_response_entities_with_internal(manager: Any) -> Dict[str, Any]:
     """Return turn-visible scope while preserving legacy manager support."""
+    route = getattr(manager, "last_route_decision", {}) or {}
+    availability = route.get("availability") if route.get("agent") == "model_availability" else None
+    if availability is not None and availability.get("turn") == getattr(manager, "current_turn", None):
+        # These are the exact labels checked by the deterministic route, not
+        # display aliases or automatically expanded model families.
+        return dict(availability["filters"])
     resolver = getattr(manager, "response_entities", None)
     if callable(resolver):
         try:
@@ -696,9 +702,12 @@ def _build_query_trace(
     links = list(getattr(manager, "last_links", []) or [])
     text = str(answer or "")
     unmatched_region = str(entities.get("unmatched_region") or "").strip()
+    availability = route.get("availability") if route.get("agent") == "model_availability" else None
     no_data = bool(unmatched_region) or _is_no_data_answer(text, has_plot=has_plot)
+    if availability is not None:
+        no_data = availability.get("status") == "no_data"
     resources = getattr(manager, "shared_resources", {}) or {}
-    runtime_models = _runtime_model_scope_override(resources, entities)
+    runtime_models = [] if availability is not None else _runtime_model_scope_override(resources, entities)
     count_scope = dict(entities)
     if unmatched_region:
         count_scope["region"] = unmatched_region
@@ -709,8 +718,12 @@ def _build_query_trace(
         if route.get("agent") in {"data_query", "data_plotting"}
         else None
     )
+    if availability is not None:
+        matched_records = availability.get("matched_rows")
     no_data_reason = ""
-    if no_data:
+    if availability is not None and no_data:
+        no_data_reason = "no finite observations in exact loaded scope"
+    elif no_data:
         # Prefer the structured diagnosis over guessing from answer text.
         no_data_reason = _resolve_no_data_reason(resources, count_scope, text)
 
@@ -808,6 +821,34 @@ def _build_data_provenance(
 ) -> Dict[str, Any]:
     entities = dict(_sanitize_response_model_scope(dict(entities or {})) or {})
     agent = str((route or {}).get("agent") or "")
+    if agent == "model_availability":
+        availability = route.get("availability") or {}
+        if availability.get("status") not in {"ok", "no_data"}:
+            return {}
+        # Do not recount via legacy alias/family matching: these counts and
+        # exact filters come from the deterministic finite-row projection.
+        provenance = {
+            "cache_timestamp": _latest_cache_timestamp(resources),
+            "matched_record_count": availability["matched_rows"],
+            "finite_record_count": availability["finite_rows"],
+            "selected_filters": dict(availability["filters"]),
+            "source": availability["source"],
+            "source_completeness_verified": False,
+            "snapshot_equivalence_verified": False,
+            "route": {"agent": agent, "confidence": route.get("confidence", 0.0), "source": route.get("source", "")},
+        }
+        if availability["status"] == "no_data":
+            provenance["no_data_reason"] = "no finite observations in exact loaded scope"
+        provenance.update(_provenance_display_fields(provenance))
+        # Use the source model label even when a legacy presentation alias
+        # exists, and distinguish finite records from all matching records.
+        provenance["display_rows"] = [
+            {"label": "Workspace", "value": availability["filters"]["workspace_code"]},
+            {"label": "Model", "value": availability["filters"]["model"]},
+            {"label": "Finite records", "value": str(availability["finite_rows"])},
+            *[row for row in provenance["display_rows"] if row["label"] != "Model"],
+        ]
+        return provenance
     if agent not in {"data_query", "data_plotting"}:
         return {}
 

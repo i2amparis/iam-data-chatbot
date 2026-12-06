@@ -56,6 +56,7 @@ from model_profiles import (
     format_model_profile_answer,
 )
 from query_plan import ScopePatch, build_query_plan, render_scope_query
+from model_availability import route_availability
 from scientific_intent import scientific_intent
 from scientific_binding import Binding, scientific_request, bind_scientific, binding_message
 from scientific_calculation import calculate_scientific, calculation_message
@@ -7775,6 +7776,16 @@ class MultiAgentManager:
         self.turn_counter = getattr(self, "turn_counter", 0) + 1
         self.current_turn = self.turn_counter
         consume_resolved_scope()  # drop any stale scope from a previous turn
+
+        # Exact availability precedes translation, intent splitting and classifier routing.
+        availability = route_availability(self, query, history, model_allowed=is_presentable_model_label)
+        if availability is not None:
+            return availability
+        # Never expose a previous availability result on an unrelated turn,
+        # including a translation failure that returns before _route_single.
+        if getattr(self, "last_route_decision", {}).get("agent") == "model_availability":
+            self.last_route_decision = {}
+            self._conversation().response_scope_override = None
 
         # Preserve literal source labels: neither translate nor split recognized scientific requests.
         if scientific_intent(re.sub(r"^(?:\s*you:\s*)+", "", str(query or ""), flags=re.IGNORECASE)) is not None:
