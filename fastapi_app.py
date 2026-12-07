@@ -844,7 +844,7 @@ def _build_data_provenance(
         # exists, and distinguish finite records from all matching records.
         provenance["display_rows"] = [
             {"label": "Workspace", "value": availability["filters"]["workspace_code"]},
-            {"label": "Model", "value": availability["filters"]["model"]},
+            *([{"label": "Model", "value": availability["filters"]["model"]}] if "model" in availability["filters"] else []),
             {"label": "Finite records", "value": str(availability["finite_rows"])},
             *[row for row in provenance["display_rows"] if row["label"] != "Model"],
         ]

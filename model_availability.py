@@ -14,6 +14,7 @@ TARGETS = {p: p[:-1] for p in ('variables', 'regions', 'scenarios', 'years')}
 SOURCE = 'Python runtime loaded timeseries records'
 AGENT = 'model_availability'
 _EXPLICIT = re.compile(r'in workspace ([A-Za-z0-9][A-Za-z0-9_-]*),\s*which (variables|regions|scenarios|years) are available across all source units for model ([^,?;]+)\?', re.I | re.ASCII)
+_RESTRICTED = re.compile(r'in workspace ([A-Za-z0-9][A-Za-z0-9_-]*),\s*which (models|variables|regions|scenarios|years) are available across all source units for (model|scenario|variable|region|year) ([^,?;]+),\s*restricted to (model|scenario|variable|region|year) ([^,?;]+)\?', re.I | re.ASCII)
 _FOLLOW = re.compile(r'(?:and )?which (variables|regions|scenarios|years) are available for the same model\?', re.I | re.ASCII)
 _YEAR = re.compile(r'(?:19[0-9]{2}|2[0-9]{3})', re.ASCII)
 
@@ -31,9 +32,21 @@ class Scope:
     workspace: str
     model: str
     target: str
+    restriction: tuple[str, str] | None = None
 
     def filters(self):
-        return {'workspace_code': self.workspace, 'model': self.model}
+        filters = {'workspace_code': self.workspace, 'model': self.model}
+        if self.restriction is not None:
+            dimension, value = self.restriction
+            filters['years' if dimension == 'year' else dimension] = value
+        return filters
+
+    def describe(self):
+        where = f'workspace {self.workspace}, model {self.model}'
+        if self.restriction is not None:
+            dimension, value = self.restriction
+            where += f', {dimension} {value}'
+        return where
 
 
 @dataclass(frozen=True)
@@ -53,6 +66,95 @@ def explicit_scope(text):
     if not _label(workspace) or not _label(model) or re.search(r'\b(?:and|then)\s+(?:model|show|list|compare|calculate|plot|explain|give|report|include)\b', model, re.I):
         return None
     return Scope(workspace, model, TARGETS[plural.lower()])
+
+
+def restricted_scope(text):
+    """Two literal constraints, one model anchor, in either order.
+
+    This is deliberately separate from the old follow-up-authorizing grammar.
+    """
+    match = _RESTRICTED.fullmatch(text.strip()) if _safe(text, 2000) else None
+    if not match:
+        return None
+    workspace, plural, first, a, second, b = match.groups()
+    first, second = first.lower(), second.lower()
+    if (first == 'model') == (second == 'model'):
+        return None
+    a, b = a.strip(), b.strip()
+    unsafe = r'\b(?:and|then)\s+(?:model|scenario|region|variable|year|show|list|compare|calculate|plot|explain|give|report|include)\b'
+    if not all(_label(v) and not re.search(unsafe, v, re.I) for v in (a, b)):
+        return None
+    model, dimension, value = (a, second, b) if first == 'model' else (b, first, a)
+    if dimension == 'year' and not re.fullmatch(r'[0-9]{4}', value):
+        return None
+    return Scope(workspace, model, plural.lower()[:-1], (dimension, value))
+
+
+@dataclass(frozen=True)
+class EntityScope:
+    workspace: str
+    dimension: str
+    value: str
+
+    @property
+    def target(self):
+        return self.dimension
+
+    def filters(self):
+        return {'workspace_code': self.workspace, 'years' if self.dimension == 'year' else self.dimension: self.value}
+
+    def describe(self):
+        return f'workspace {self.workspace}, {self.dimension} {self.value}'
+
+
+def entity_scope(text):
+    match = re.fullmatch(r'in workspace ([A-Za-z0-9][A-Za-z0-9_-]*),\s*what data (?:are|is) available for (model|scenario|variable|region|year) ([^,?;]+)\?', text.strip(), re.I | re.ASCII) if _safe(text, 2000) else None
+    if not match:
+        return None
+    workspace, dimension, value = match.groups()
+    dimension, value = dimension.lower(), value.strip()
+    if not _label(workspace) or not _label(value) or re.search(r'\b(?:and|then|restricted to|in workspace)\b', value, re.I):
+        return None
+    if dimension == 'year' and not re.fullmatch(r'[0-9]{4}', value):
+        return None
+    return EntityScope(workspace, dimension, value)
+
+
+def project_entity(scope, rows):
+    if scope.dimension == 'year' and not _YEAR.fullmatch(scope.value):
+        return Projection('invalid_filter')
+    if not isinstance(rows, list) or not rows:
+        return Projection('source_unavailable')
+    workspace_seen = False
+    matched = finite_rows = 0
+    column = 'modelName' if scope.dimension == 'model' else scope.dimension
+    for row in rows:
+        if not isinstance(row, dict):
+            return Projection('invalid_row')
+        if row.get('workspace_code') != scope.workspace:
+            continue
+        workspace_seen = True
+        if scope.dimension != 'year':
+            if not _label(row.get(column)):
+                return Projection('invalid_row')
+            if row[column] != scope.value:
+                continue
+        if not all(_label(row.get(k)) for k in ('modelName', 'variable', 'region', 'scenario', 'unit')):
+            return Projection('invalid_row')
+        years = _year_map(row)
+        if years is None:
+            return Projection('invalid_row')
+        if scope.dimension == 'year':
+            if scope.value not in years:
+                continue
+            finite = years[scope.value] is not None
+        else:
+            finite = any(v is not None for v in years.values())
+        matched += 1
+        finite_rows += int(finite)
+    if not workspace_seen:
+        return Projection('unknown_workspace')
+    return Projection('ok' if finite_rows else 'no_data', (scope.value,) if finite_rows else (), matched, finite_rows)
 
 
 def followup_target(text):
@@ -105,17 +207,27 @@ def project(scope, rows):
         workspace_seen = True
         if row.get('modelName') != scope.model:
             continue
-        matched += 1
         if not all(_label(row.get(k)) for k in ('variable', 'region', 'scenario', 'unit')):
             return Projection('invalid_row')
         years = _year_map(row)
         if years is None:
             return Projection('invalid_row')
         finite = [year for year, value in years.items() if value is not None]
+        if scope.restriction is not None:
+            dimension, value = scope.restriction
+            if dimension == 'year':
+                if value not in years:
+                    continue
+                finite = [year for year in finite if year == value]
+            elif row.get(dimension) != value:
+                continue
+        # Structural matches may include null-only rows. Finite rows are the
+        # availability criterion, including a real zero or negative number.
+        matched += 1
         if not finite:
             continue
         finite_rows += 1
-        values.update(finite if scope.target == 'year' else [row[scope.target]])
+        values.update(finite if scope.target == 'year' else [row['modelName' if scope.target == 'model' else scope.target]])
         if len(values) > 500:
             return Projection('option_limit')
     if not workspace_seen:
@@ -146,7 +258,7 @@ def prior_scope(route, history, turn, target):
 
 
 def route_availability(manager, query, history, *, model_allowed):
-    explicit = explicit_scope(query)
+    explicit = entity_scope(query) or restricted_scope(query) or explicit_scope(query)
     target = followup_target(query)
     if explicit is None and target is None:
         return None
@@ -154,14 +266,19 @@ def route_availability(manager, query, history, *, model_allowed):
     if scope is None:
         result = Projection('unresolved_scope')
         answer = 'I cannot verify the exact workspace and model from the immediately preceding availability answer. Please name both explicitly.'
-    elif not model_allowed(scope.model):
+    elif isinstance(scope, EntityScope) and scope.dimension == 'model' and not model_allowed(scope.value):
+        result = Projection('invalid_filter')
+        answer = f'Cannot verify a presentable exact model label (invalid_filter) for {scope.describe()}. No wider scope was tried.'
+    elif not isinstance(scope, EntityScope) and not model_allowed(scope.model):
         result = Projection('unpresentable_model')
         answer = 'I cannot verify a presentable exact model label. No wider scope was tried.'
         scope = None
     else:
-        result = project(scope, manager.shared_resources.get('ts'))
-        where = f'workspace {scope.workspace}, model {scope.model}'
-        if result.status == 'ok':
+        result = (project_entity if isinstance(scope, EntityScope) else project)(scope, manager.shared_resources.get('ts'))
+        where = scope.describe()
+        if result.status == 'ok' and isinstance(scope, EntityScope):
+            answer = f'Found {result.finite_rows} series rows with finite observations for {where}.'
+        elif result.status == 'ok':
             answer = f'Available {scope.target}s ({len(result.values)}) for {where}:\n' + '\n'.join('- ' + v for v in result.values)
         elif result.status == 'no_data':
             answer = f'No finite {scope.target} availability was found in the loaded rows for {where}. No wider scope was tried.'
