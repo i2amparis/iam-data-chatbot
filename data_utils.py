@@ -197,9 +197,12 @@ def _matched_workspace(question: str, entries: list[dict]) -> dict | None:
             values.append(entry.get("code"))
         for value in values:
             normalized_value = re.sub(r"[^a-z0-9]+", " ", str(value or "").casefold()).strip()
-            if normalized_value and len(normalized_value) > 3 and re.search(
-                rf"(?<![a-z0-9]){re.escape(normalized_value)}(?![a-z0-9])", normalized_query
-            ):
+            name = rf"(?<![a-z0-9]){re.escape(normalized_value)}(?![a-z0-9])"
+            # A one-word title such as "Baseline" is also a scenario name, so it
+            # selects the study only when it is called a study.
+            if value == entry.get("title") and " " not in normalized_value:
+                name = rf"{name} (?:study|workspace)\b|\b(?:study|workspace) (?:called|named|titled) {name}(?! scenario)"
+            if normalized_value and len(normalized_value) > 3 and re.search(name, normalized_query):
                 return entry
     return None
 

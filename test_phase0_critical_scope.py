@@ -42,6 +42,17 @@ class CriticalScopeTests(unittest.TestCase):
         self.assertIsNone(_matched_workspace('show emissions under net-zero in 2050',
                                              [{'code': 'net-zero', 'title': 'Long term targets'}]))
 
+    def test_one_word_study_title_is_not_taken_from_a_scenario_name(self):
+        entries = [{'code': 'eu_china_baseline', 'title': 'Baseline'}]
+        for query in ('CO2 emissions in the baseline scenario', 'Baseline results for China',
+                      'which models have a baseline?', 'compare baseline and net zero in this study'):
+            with self.subTest(query=query):
+                self.assertIsNone(_matched_workspace(query, entries))
+        for query in ('what is in the Baseline study?', 'the study called Baseline',
+                      'show data from eu_china_baseline'):
+            with self.subTest(query=query):
+                self.assertEqual(_matched_workspace(query, entries)['code'], 'eu_china_baseline')
+
     def test_unknown_model_guard_and_known_alias(self):
         mgr = test_manager_fallback.ManagerFallbackTests()._build_manager({})
         mgr.entity_extractor.available_models = ['GCAM', 'GCAM-PR 5.3']
