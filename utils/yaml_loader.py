@@ -18,7 +18,10 @@ def load_all_yaml_files(directory: str) -> Dict[str, Any]:
     error_count = 0
 
     for root, dirs, files in os.walk(directory):
-        for filename in files:
+        # Directory order differs between file systems, and equal matches are
+        # decided by definition order.
+        dirs.sort()
+        for filename in sorted(files):
             if filename.endswith((".yaml", ".yml")):
                 full_path = os.path.join(root, filename)
                 try:
