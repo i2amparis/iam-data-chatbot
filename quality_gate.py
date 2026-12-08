@@ -40,6 +40,18 @@ UNIT_TEST_MODULES = [
     "test_quality_gate.py",
     "test_response_fixes.py",
     "test_question_handling.py",
+    "test_phase0_critical_scope.py",
+    "test_phase0_sprint2a.py",
+    "test_phase0_sprint2b.py",
+    "test_phase0_sprint2c.py",
+    "test_phase0_sprint2d.py",
+    "test_phase0_sprint3a.py",
+    "test_phase0_sprint3b.py",
+    "test_phase0_sprint3c.py",
+    "test_phase0_sprint3d.py",
+    "test_phase0_sprint3e_fix.py",
+    "test_phase0_sprint4.py",
+    "test_phase2_discovery.py",
 ]
 
 REAL_DATA_TEST_MODULES = ["test_golden_real_data.py"]

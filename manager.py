@@ -25,12 +25,15 @@ from data_utils import (
     _looks_like_plot_request,
     _variable_matches_query_signal,
     _matched_workspace,
+    _without_explicit_workspace_code,
+    _explicit_variable_in_query,
     _workspace_entries,
     _workspace_summary,
     sanitize_variable_for_query,
 )
 from canonical_aliases import (
     SCENARIO_FAMILY_PATTERNS,
+    REGION_ALIASES,
     regions_equivalent,
     canonical_region_from_query,
     canonical_scenario_from_query,
@@ -60,8 +63,18 @@ from model_availability import route_availability
 from scientific_intent import scientific_intent
 from scientific_binding import Binding, scientific_request, bind_scientific, binding_message
 from scientific_calculation import calculate_scientific, calculation_message
+from electricity_comparison import parse_electricity_comparison
+from contextual_variable import replacement_target, replacement_scope, selected_rows
+from contextual_year import parse_temporal_edit, temporal_scope, temporal_description
+from scientific_routing import scientific_question_kind, scientific_answer
+from contextual_dimensions import (DimensionEdit, readout_kind, parse_dimension_edit, dimension_scope, filter_description)
+from temporal_discovery import (parse_temporal_request, catalogue_variable, hydrogen_production_variable, reported_values, choose_discrete_slice)
+from model_scenario_comparison import parse_model_scenario_comparison, select_comparable_records
+from model_aliases import curated_model_family_key
+from data_utils import format_time_series_data
 from record_cache import distinct_values, records_by_field
 from model_aliases import (
+    build_model_alias_map,
     display_model_label,
     is_presentable_model_label,
     model_family_key,
@@ -69,7 +82,7 @@ from model_aliases import (
     resolve_model_candidates,
 )
 from utils_query import extract_region_from_query
-from year_filters import YearFilter, extract_year_filter, extract_year_range
+from year_filters import YearFilter, extract_year_filter, extract_year_range, is_finite_numeric_value
 from llm_config import ROUTER_MODEL
 from resolved_scope import (
     has_numeric_result_table,
@@ -1196,11 +1209,104 @@ class MultiAgentManager:
             f"Ask for one of these variables (e.g. `show {matched_variables[0]} for World`) to see values.",
         ])
 
+    def _explicit_workspace_discovery_answer(self, query: str, plan) -> Optional[str]:
+        """Handle a bounded, exact-variable projection inside a named study.
+
+        Only the supported discovery grammar enters this path. Unknown filters
+        in that grammar trigger clarification rather than a global projection.
+        The established availability renderer remains the execution path.
+        """
+        if plan.intent != "availability" or plan.output_mode == "plot":
+            return None
+        records = self.shared_resources.get("ts") or []
+        if not records:
+            return None
+        entry = _matched_workspace(query, _workspace_entries(records))
+        if not entry:
+            return None
+        code = str(entry.get("code") or "")
+        # Remove the whole dedicated code clause, not merely the code token.
+        # "For eu-headed" must not contribute the geography EU.
+        cleaned, count = re.subn(
+            rf"(?<![\w-])(?:in|within|from|for)\s+(?:the\s+)?{re.escape(code)}"
+            r"(?![\w-])(?:\s+(?:study|workspace))?\s*[,;]?",
+            " ", query, flags=re.I,
+        )
+        if not count:
+            return None  # Public-title and other forms retain the existing route.
+        cleaned = cleaned.strip(" ,;?.!")
+        available_variables = set(getattr(self.entity_extractor, "available_variables", []) or [])
+        if not available_variables:
+            available_variables = set(distinct_values(records, "variable"))
+        variable = _explicit_variable_in_query(cleaned, available_variables)
+        if not variable:
+            return None
+        prefix = re.match(
+            r"^(?:list|which|what|show)\s+(?:available\s+)?"
+            r"(regions|countries|models|scenarios)\b\s*"
+            r"(?:with\s+data\s+for|publish(?:es)?|report(?:s)?|provide(?:s)?|"
+            r"have\s+data\s+for|cover(?:s)?)\s+",
+            cleaned, flags=re.I,
+        )
+        if not prefix:
+            return None
+        target = {"regions": "region", "countries": "region", "models": "model", "scenarios": "scenario"}[prefix.group(1).casefold()]
+        exact = re.match(rf"`?{re.escape(variable)}`?(?![\w|])", cleaned[prefix.end():], flags=re.I)
+        if not exact:
+            return None
+        tail = cleaned[prefix.end() + exact.end():].strip()
+        scope: Dict[str, Any] = {"action": "query", "workspace_code": code, "variable": variable}
+        # Support point-year filters. Range and compound filters must not be
+        # silently dropped; clarify them until the broader parser is migrated.
+        year = re.search(r"\b(?:in|for|at)\s+((?:19|2\d)\d{2})\s*$", tail, flags=re.I)
+        if year:
+            scope["start_year"] = scope["end_year"] = int(year.group(1))
+            tail = tail[:year.start()].strip()
+        self._record_route_decision("data_query", 1.0, "deterministic", "explicit workspace availability")
+        self.clarification_context = None
+        self._conversation().response_scope_override = dict(scope)
+        if tail:
+            place = re.fullmatch(r"(?:for|in)\s+(.+)", tail, flags=re.I)
+            if target == "region" or not place:
+                return (f"Please specify the remaining filters for study `{code}` separately. "
+                        "I did not broaden the request to other studies.")
+            label = place.group(1).strip()
+            regions = getattr(self.entity_extractor, "available_regions", []) or distinct_values(records, "region")
+            # Resolve the isolated phrase, not the complete data request.
+            region = next((str(value) for value in regions if str(value).casefold() == label.casefold()), "")
+            if not region:
+                def normalize(value):
+                    return re.sub(r"[^a-z0-9]+", " ", str(value).casefold()).strip()
+                if any(normalize(label) == normalize(alias)
+                       for aliases, _canonical in REGION_ALIASES for alias in aliases):
+                    region = canonical_region_from_query(label, regions) or ""
+                    # A canonical alias may not exist in this runtime.
+                    if region and not any(regions_equivalent(region, value) for value in regions):
+                        region = ""
+            # Require positive catalogue evidence for every supported place.
+            if not region or re.search(r"\b(?:and|or|under|from|with|between|after|before|until)\b", label, re.I):
+                return (f"Please clarify the region/filter `{label}` in study `{code}`. "
+                        "I did not substitute another region or study.")
+            scope["region"] = region
+        self._conversation().response_scope_override = dict(scope)
+        result = self._scoped_availability_answer(cleaned, (target,), scope, strict_workspace=True)
+        if result is None:
+            return f"No data found for `{variable}` in study `{code}` for the requested scope."
+        # Availability is a valid new context, not a numeric result. Projected
+        # values must not be confused with filters chosen by the user.
+        if " (0):** none" in result:
+            self._conversation().record_attempt(scope)
+        else:
+            self.last_entities = dict(scope)
+        return self._append_relevant_links(result, query, scope, "data_query")
+
     def _scoped_availability_answer(
         self,
         query: str,
         targets: tuple[str, ...],
         scope: Optional[Dict[str, Any]] = None,
+        *,
+        strict_workspace: bool = False,
     ) -> Optional[str]:
         """Project requested dimensions from the runtime availability matrix.
 
@@ -1210,17 +1316,18 @@ class MultiAgentManager:
         pronouns reuse the exact prior variable scope.
         """
         metadata = self.shared_resources.get("metadata")
-        if metadata is None:
+        entities = dict(scope or {})
+        workspace = str(entities.get("workspace_code") or "") if strict_workspace else ""
+        if metadata is None and not workspace:
             return None
 
-        entities = dict(scope or {})
         all_variables = sorted(getattr(metadata, "all_variables", set()) or [])
         carried_variable = str(entities.get("variable") or "").strip()
         explicit_variable = (
             self._match_catalog_value_from_text(query, all_variables)
             or preferred_variable_from_query(query, all_variables)
         )
-        variable = explicit_variable or carried_variable
+        variable = carried_variable if workspace else (explicit_variable or carried_variable)
         if not variable and not carried_variable:
             if any(_looks_like_category_list_request(query, category)
                    for category in ("models", "variables", "regions", "scenarios", "workspaces")):
@@ -1231,8 +1338,10 @@ class MultiAgentManager:
             variable = sanitize_variable_for_query(extracted.get("variable"), query)
         if not variable:
             return None
-        info = metadata.get_available_for_variable(variable)
-        resolved = info.get("variable")
+        # The global availability matrix does not preserve workspace identity.
+        # For a bounded study use the requested variable and actual records.
+        info = metadata.get_available_for_variable(variable) if metadata is not None and not workspace else {}
+        resolved = variable if workspace else info.get("variable")
         if not resolved:
             return None
 
@@ -1246,7 +1355,24 @@ class MultiAgentManager:
         rows: List[Dict[str, Any]] = []
         matrix = getattr(metadata, "availability_matrix", {}) or {}
         region_map = matrix.get(resolved, {}) if isinstance(matrix, dict) else {}
-        if isinstance(region_map, dict) and region_map:
+        if workspace:
+            for record in records_by_field(self.shared_resources.get("ts") or [], "workspace_code").get(workspace, []):
+                if record.get("variable") != resolved:
+                    continue
+                years = {int(key) for key, value in record.items()
+                         if str(key).isdigit() and len(str(key)) == 4 and is_finite_numeric_value(value)}
+                if isinstance(record.get("years"), dict):
+                    years.update(int(key) for key, value in record["years"].items()
+                                 if str(key).isdigit() and len(str(key)) == 4 and is_finite_numeric_value(value))
+                if years:
+                    rows.append({
+                        "region": str(record.get("region") or ""),
+                        "scenario": str(record.get("scenario") or ""),
+                        "model": str(record.get("modelName") or record.get("model") or ""),
+                        "years": years,
+                        "unit": str(record.get("unit") or ""),
+                    })
+        elif isinstance(region_map, dict) and region_map:
             for region, scenario_map in region_map.items():
                 for scenario, model_map in (scenario_map or {}).items():
                     for model, years in (model_map or {}).items():
@@ -1307,6 +1433,11 @@ class MultiAgentManager:
             "scenario": (explicit_scenarios or _scope_values("scenario", "scenarios")),
             "model": (mentioned_models or _scope_values("model", "models")),
         }
+        if workspace:
+            # The explicit-study route has already resolved the filters against
+            # the full catalogue. Do not infer new filters from study-only rows.
+            filters = {dimension: _scope_values(dimension, dimension + "s")
+                       for dimension in ("region", "scenario", "model")}
         # A requested dimension is projected, never constrained by stale state.
         for target in requested:
             filters[target] = []
@@ -1329,6 +1460,8 @@ class MultiAgentManager:
         def _matches(dimension: str, actual: str, expected: str) -> bool:
             if actual.casefold() == expected.casefold():
                 return True
+            if workspace and dimension == "region":
+                return regions_equivalent(actual, expected)
             return dimension == "scenario" and scenario_in_family(actual, expected)
 
         def _row_matches(row: Dict[str, Any]) -> bool:
@@ -1372,14 +1505,21 @@ class MultiAgentManager:
 
         labels = {"region": "Regions", "scenario": "Scenarios", "model": "Models"}
         lines = [f"### Availability for {resolved}", ""]
+        if workspace:
+            lines.extend([f"Study: `{workspace}`.", ""])
         for target in requested:
             title = labels[target]
             values = projected.get(target, [])
+            if workspace and target == "model":
+                values = sorted({display_model_label(value) for value in values}, key=str.casefold)
             sample = values[:20]
             suffix = f" … and {len(values) - len(sample)} more" if len(values) > len(sample) else ""
             lines.append(f"**{title} ({len(values)}):** " + (", ".join(sample) if sample else "none") + suffix)
             lines.append("")
         unit = info.get("unit")
+        if workspace:
+            units = sorted({row["unit"] for row in eligible_rows if row.get("unit")})
+            unit = units[0] if len(units) == 1 else ("multiple" if units else "")
         if unit:
             lines.append(f"Recorded unit: `{unit}`.")
         return "\n".join(lines).strip()
@@ -2269,6 +2409,36 @@ class MultiAgentManager:
             reason,
         )
         return agent_name
+
+    def _explicit_unknown_data_model(self, query: str) -> str:
+        """Conservative check of dedicated, name-shaped model constraints."""
+        if not _looks_like_data_request(query):
+            return ""
+        match = re.search(
+            r"\b(?:(?:for|using|with|from)\s+(?:the\s+)?"
+            r"(?:(?:imaginary|unknown|nonexistent|non-existent)\s+)?model"
+            r"|(?:imaginary|unknown|nonexistent|non-existent)\s+model)\s+"
+            r"([A-Za-z0-9][\w.-]*(?:\s+v?\d+(?:\.\d+)*)?)",
+            query, re.I,
+        )
+        if not match:
+            return ""
+        name = match.group(1).rstrip(".")
+        if not (re.search(r"[-_.\d]", name) or re.search(r"[A-Z]", name)
+                or re.search(r"\b(?:imaginary|unknown|nonexistent|non-existent)\b", match.group(0), re.I)):
+            return ""
+        runtime = list(getattr(self.entity_extractor, "available_models", []) or [])
+        runtime.extend(str(m.get("modelName") or "") for m in self.shared_resources.get("models", []) if isinstance(m, dict))
+        runtime.extend(distinct_values(self.shared_resources.get("ts") or [], "modelName"))
+        aliases = build_model_alias_map(runtime)
+        key = normalize_model_name(name)
+        if key in aliases or name.casefold() in aliases:
+            return ""
+        for profile in find_model_profiles(name):
+            if any(normalize_model_name(str(value or "")) == key
+                   for value in [profile.get("name"), *(profile.get("aliases") or [])]):
+                return ""
+        return name
 
     def _mentions_known_model(self, query: str) -> bool:
         q = (query or "").strip().lower()
@@ -4942,6 +5112,21 @@ class MultiAgentManager:
             if options:
                 self._apply_clarification_option(self.clarification_context, 0)
 
+    def _unavailable_year_edit_scope(self, query: str, plan) -> dict:
+        """Prior scope with the requested year, only for a year-only edit of it."""
+        prior = dict(self.last_entities or {})
+        if not prior.get("variable") or self.clarification_context or not plan.followup:
+            return {}
+        if not re.search(r"\b(?:keep|set|use)\b", query, re.IGNORECASE):
+            return {}
+        explicit = self.entity_extractor.extract(query)
+        if any(explicit.get(key) for key in ("region", "regions", "unmatched_region", "model",
+                                             "models", "scenario", "scenarios", "workspace_code")):
+            return {}
+        if explicit.get("variable") not in (None, "", prior["variable"]):
+            return {}
+        return plan.year_filter.apply(prior)
+
     def _result_scope_edit_answer(self, query: str, plan, history, scope) -> Optional[str]:
         """Apply explicit conversational edits to a resolved numeric request.
 
@@ -5036,6 +5221,450 @@ class MultiAgentManager:
             self._conversation().response_scope_override = dict(edited)
         return self._append_relevant_links(response, query, edited, "data_query")
 
+    def _complete_electricity_comparison_answer(self, query, history=None, context=None):
+        # Only consume fully specified fresh requests. Contextual comparisons
+        # and additional dimensions stay in the normal conversational router.
+        if self.last_entities or self.clarification_context or (context or {}).get("last_entities"):
+            return None
+        request = parse_electricity_comparison(query)
+        if request is None:
+            return None
+        agent = getattr(self, "agents", {}).get("data_query")
+        records = self.shared_resources.get("ts") or []
+        if agent is None or not records:
+            return None
+        catalogue = {str(value).casefold(): str(value) for value in distinct_values(records, "variable") if value}
+        regions = [str(value) for value in distinct_values(records, "region") if value]
+        region = next((value for value in regions if value.casefold() == request.region.casefold()), "")
+        if not region:
+            canonical = next((name for aliases, name in REGION_ALIASES
+                              if request.region.casefold() in {alias.casefold() for alias in aliases}), None)
+            if canonical:
+                region = next((value for value in regions if regions_equivalent(value, canonical)), "")
+        if not region:
+            region = next((value for value in regions if regions_equivalent(value, request.region)), "")
+        self._record_route_decision("data_query", 1.0, "deterministic", "complete electricity variable comparison")
+        if not region:
+            self._conversation().response_scope_override = {}
+            return f"I couldn't find `{request.region}` as a region in the loaded IAM PARIS data. No other region was substituted."
+        missing = [value for value in request.variables if value.casefold() not in catalogue]
+        if missing:
+            self._conversation().response_scope_override = {}
+            return "No data found for requested variable(s): " + ", ".join(f"`{value}`" for value in missing) + ". No broader variable was substituted."
+        entities = {
+            "action": "query", "variables": [catalogue[value.casefold()] for value in request.variables],
+            "region": region, "start_year": request.year, "end_year": request.year,
+            "comparison": "variable",
+        }
+        # Pass canonical structured scope, not the ambiguous conjunction text.
+        # The comparison renderer already validates variable/region/year and
+        # selects a study by joint coverage. Original wording is used for links.
+        canonical_query = f"Show {entities['variables'][0]} and {entities['variables'][1]} for {region} in {request.year}."
+        response = agent.handle_with_entities(canonical_query, entities, history)
+        actual_scope = consume_resolved_scope()
+        if request.same_units and has_numeric_result_table(response):
+            if not actual_scope.get("unit") or actual_scope.get("unit") == "multiple":
+                self._conversation().response_scope_override = {}
+                return "No comparison returned: the reported series do not have a verified common same unit. Choose comparable units or a more specific scope."
+        if actual_scope:
+            record_resolved_scope(**actual_scope)
+        self._persist_last_entities(entities, response)
+        self._update_clarification_context("data_query", query, response, entities)
+        return self._append_relevant_links(response, query, self.last_entities, "data_query")
+
+    def _bounded_model_scenario_comparison_answer(self, query, context=None):
+        # Do not intercept follow-ups or pending choices. The parser accepts
+        # only complete CO2 requests with one region and one projection year.
+        if self.last_entities or self.clarification_context or (context or {}).get("last_entities"):
+            return None
+        request = parse_model_scenario_comparison(query)
+        if request is None:
+            return None
+        records = self.shared_resources.get("ts") or []
+        if not records or getattr(self, "agents", {}).get("data_query") is None:
+            return None
+        def region_matches(actual, label):
+            canonical = next((name for aliases, name in REGION_ALIASES
+                              if label.casefold() in {a.casefold() for a in aliases}), label)
+            return actual.casefold() == label.casefold() or regions_equivalent(actual, canonical)
+        selection = select_comparable_records(
+            request, records_by_field(records, "variable").get("Emissions|CO2", []),
+            region_matches=region_matches, family_key=curated_model_family_key,
+            scenario_member=lambda code, family: code.casefold() == family.casefold() or scenario_in_family(code, family),
+            finite=is_finite_numeric_value, presentable=is_presentable_model_label,
+        )
+        self._record_route_decision("data_query", 1.0, "deterministic", "bounded model/scenario comparison")
+        if not selection.rows:
+            self._conversation().response_scope_override = {}
+            return selection.message
+        raw_models = sorted({str(r["modelName"]) for r in selection.rows})
+        displayed = [display_model_label(m) for m in raw_models]
+        if len(set(displayed)) != len(raw_models):
+            self._conversation().response_scope_override = {}
+            return "No comparable data found: distinct source model labels share a display name. Choose unambiguous model versions."
+        dimension = "model" if request.kind in {"model", "variants"} else "scenario"
+        scenarios = sorted({str(r["scenario"]) for r in selection.rows})
+        entities = {"action": "query", "variable": "Emissions|CO2", "region": selection.region,
+                    "workspace_code": selection.workspace, "start_year": request.year,
+                    "end_year": request.year, "comparison": dimension, "scenarios": scenarios,
+                    "all_scenarios": False}
+        if len(raw_models) == 1:
+            entities["model"] = raw_models[0]
+        elif request.kind in {"model", "variants"}:
+            entities["models"] = raw_models
+        table = format_time_series_data(selection.rows, "Emissions|CO2", selection.region,
+                                        request.year, request.year, selection.workspace)
+        actual = consume_resolved_scope()
+        if not actual or not has_numeric_result_table(table):
+            self._conversation().response_scope_override = {}
+            return "No comparable data found after validating the selected observations."
+        actual["comparison"] = dimension
+        actual["all_scenarios"] = False
+        record_resolved_scope(**actual)
+        response = selection.message + "\n\n" + table
+        self._persist_last_entities(entities, response)
+        self._update_clarification_context("data_query", query, response, entities)
+        return self._append_relevant_links(response, query, self.last_entities, "data_query")
+
+    def _bounded_temporal_discovery_answer(self, query, context=None):
+        request = parse_temporal_request(query)
+        if request is None:
+            return None
+        # All dimensions of these requests are stated explicitly. Do not
+        # inherit prior numeric scope; do not consume pending choices.
+        if self.clarification_context:
+            return None
+        records = self.shared_resources.get("ts") or []
+        if not records:
+            return None
+        self._record_route_decision("data_query", 1.0, "deterministic", "bounded temporal/discovery request")
+        state = self._conversation()
+        state.response_scope_override = {}
+        by_variable = records_by_field(records, "variable")
+        workspaces = distinct_values(records, "workspace_code")
+        workspace = next((w for w in workspaces if w.casefold() == request.workspace), "")
+        if request.workspace and not workspace:
+            return f"No data found for requested study `{request.workspace}`. No other study was substituted."
+        def region_matches(actual, label):
+            canonical = next((name for aliases, name in REGION_ALIASES
+                              if label.casefold() in {a.casefold() for a in aliases}), label)
+            return actual.casefold() == label.casefold() or regions_equivalent(actual, canonical)
+        scope = {"action": "query"}
+        if workspace:
+            scope["workspace_code"] = workspace
+        if request.kind == "topic":
+            rows_by_variable = {}
+            for variable in sorted(v for v in by_variable if hydrogen_production_variable(v)):
+                rows = [r for r in by_variable[variable] if r.get("workspace_code") == workspace]
+                try:
+                    units = sorted({str(r.get("unit") or "unreported") for r in rows
+                                    if reported_values(r, is_finite_numeric_value)})
+                except ValueError:
+                    return "No data found that can be verified: conflicting observations in the requested study."
+                if units:
+                    rows_by_variable[variable] = units
+            if not rows_by_variable:
+                return f"No data found for hydrogen production variables in study `{workspace}`. No other study was substituted."
+            scope.update(variables=list(rows_by_variable), discovery_target="variables", reported_only=True)
+            state.response_scope_override = scope
+            lines = [f"Hydrogen production variables with reported observations in study `{workspace}`:",
+                     "Physical energy output and economic production indicators are distinct; inspect their reported units."]
+            lines.extend(f"- `{v}` — {', '.join(units)}" for v, units in rows_by_variable.items())
+            return self._append_relevant_links("\n\n".join(lines), query, scope, "data_query")
+        variable = catalogue_variable(request.variable, by_variable)
+        if not variable:
+            return f"No data found for requested variable `{request.variable}`. No broader variable was substituted."
+        scope["variable"] = variable
+        region_catalogue = distinct_values(records, "region")
+        for label in request.regions:
+            if not any(region_matches(r, label) for r in region_catalogue):
+                return f"I couldn't find `{label}` as a region in the loaded IAM PARIS data. No other region was substituted."
+        rows = [r for r in by_variable.get(variable, []) if r.get("workspace_code")
+                and (not workspace or r.get("workspace_code") == workspace)
+                and any(region_matches(str(r.get("region") or ""), label) for label in request.regions)]
+        if request.kind in {"years", "studies"}:
+            coverage = {}
+            labels = set()
+            try:
+                for row in rows:
+                    years = reported_values(row, is_finite_numeric_value)
+                    if years:
+                        coverage.setdefault(row["workspace_code"], set()).update(int(y) for y in years)
+                        labels.add(str(row["region"]))
+            except ValueError:
+                return "No data found that can be verified: conflicting observations in the requested scope."
+            if not coverage:
+                return f"No data found for `{variable}` in `{request.regions[0]}`" + (f" in study `{workspace}`." if workspace else ".")
+            scope.update(region=sorted(labels)[0], discovery_target=request.kind, reported_only=True)
+            if len(labels) > 1:
+                scope["regions"] = sorted(labels)
+                scope.pop("region", None)
+            if request.kind == "years":
+                years = sorted(set().union(*coverage.values()))
+                scope["available_years"] = years
+                lines = [f"Available years for `{variable}` in `{request.regions[0]}`: " + ", ".join(map(str, years)) + ".",
+                         "A year is included if at least one series reports a finite observation; coverage can differ by model and scenario."]
+                lines.extend(f"- `{code}`: " + ", ".join(map(str, sorted(values))) for code, values in sorted(coverage.items()))
+            else:
+                scope["available_studies"] = sorted(coverage)
+                titles = {e["code"]: e["title"] for e in _workspace_entries(records)}
+                lines = [f"Studies reporting `{variable}` in `{request.regions[0]}` (at least one finite observation):"]
+                lines.extend(f"- {titles.get(code, code)} (`{code}`): {len(years)} reported years" for code, years in sorted(coverage.items()))
+            state.response_scope_override = scope
+            return self._append_relevant_links("\n\n".join(lines), query, scope, "data_query")
+        selected = choose_discrete_slice(rows, request.regions, request.years, is_finite_numeric_value, region_matches)
+        if selected is None:
+            return "No data found for the requested discrete years in a verified study/unit slice. No other years were substituted."
+        study, unit, selected_rows, coverage = selected
+        year_text = ", ".join(map(str, request.years))
+        scope.update(workspace_code=study, requested_years=list(request.years),
+                     start_year=min(request.years), end_year=max(request.years),
+                     requested_regions=list(request.regions), comparison="region" if len(request.regions) > 1 else "year")
+        sections = [f"Study: `{study}`; reported unit: `{unit}`. Requested discrete years: {year_text}. Only those years are shown."
+                    + (" Selected study/unit by greatest requested region-year coverage, then number of distinct observations." if not workspace else "")
+                    + " Separate series are shown; no pooled cross-model comparison is implied."]
+        actual_scopes = []
+        observed_years = set()
+        for label in request.regions:
+            matching = [r for r in selected_rows if region_matches(str(r.get("region") or ""), label)]
+            # Keep raw geographical labels separate instead of collapsing
+            # multiple labels that happen to be considered equivalent.
+            actual_labels = sorted({str(r["region"]) for r in matching})
+            if not actual_labels:
+                sections.append(f"No data for `{label}` at the requested years in study `{study}`.")
+                continue
+            for region in actual_labels:
+                subset = [r for r in matching if r["region"] == region]
+                table = format_time_series_data(subset, variable, region, min(request.years), max(request.years), study)
+                actual = consume_resolved_scope()
+                if not actual or not has_numeric_result_table(table):
+                    sections.append(f"No data for `{region}` after validating the requested observations.")
+                    continue
+                years = sorted({int(y) for r in subset for y in r["years"]})
+                observed_years.update(years)
+                missing = sorted(set(request.years) - set(years))
+                if missing:
+                    sections.append(f"`{region}` has no reported observation for: " + ", ".join(map(str, missing)) + ".")
+                table = table.replace(f"years `{min(request.years)}-{max(request.years)}`", f"years `{year_text}`")
+                sections.append(table)
+                actual_scopes.append(actual)
+        if not actual_scopes:
+            return "No data found after validating the requested discrete years."
+        actual_regions = sorted({s["region"] for s in actual_scopes})
+        scope.update(regions=actual_regions, observed_years=sorted(observed_years),
+                     scenarios=sorted({v for s in actual_scopes for v in s.get("scenarios", [])}),
+                     result_models=sorted({v for s in actual_scopes for v in s.get("result_models", [])}),
+                     unit=actual_scopes[0]["unit"], all_scenarios=True)
+        if len(actual_regions) == 1:
+            scope["region"] = actual_regions[0]
+        response = "\n\n".join(sections)
+        record_resolved_scope(**scope)
+        self._persist_last_entities(scope, response)
+        return self._append_relevant_links(response, query, self.last_entities, "data_query")
+
+    def _contextual_variable_replacement_answer(self, query):
+        # Only explicit replacement language; pending choices retain precedence.
+        previous = dict(self.last_entities or {})
+        if not previous or self.clarification_context:
+            return None
+        base = previous.get("variable")
+        if not base and len(previous.get("variables") or []) == 1:
+            base = previous["variables"][0]
+        if not base or len(previous.get("variables") or []) > 1:
+            return None
+        target = replacement_target(query, base)
+        if target is None:
+            return None
+        scope = replacement_scope(previous, target)
+        return self._render_contextual_scope(query, scope)
+
+    def _contextual_temporal_edit_answer(self, query):
+        edit = parse_temporal_edit(query)
+        previous = dict(self.last_entities or {})
+        if edit is None or self.clarification_context or not previous.get("variable"):
+            return None
+        if len(previous.get("variables") or []) > 1:
+            return None
+        if not previous.get("workspace_code") or not (previous.get("region") or previous.get("regions")):
+            return None
+        if not self.shared_resources.get("ts"):
+            return None
+        try:
+            scope = temporal_scope(previous, edit)
+        except ValueError as exc:
+            self._record_route_decision("data_query", 1.0, "conversation_state", "ambiguous temporal edit")
+            self._conversation().response_scope_override = {}
+            return str(exc)
+        return self._render_contextual_scope(query, scope, temporal_kind=edit.kind)
+
+    def _contextual_dimensions_answer(self, query):
+        previous = dict(self.last_entities or {})
+        if (self.clarification_context or not previous.get('variable')
+                or len(previous.get('variables') or []) > 1
+                or not previous.get('workspace_code')
+                or not (previous.get('region') or previous.get('regions'))
+                or not previous.get('result_models')):
+            return None
+        kind = readout_kind(query)
+        if not kind and not re.match(r'^\s*(?:(?:now|please|and)\s+)*(?:only|just|use|show|switch|change|also|include|add|compare|all|keep)\b', query, re.I):
+            return None
+        records = self.shared_resources.get('ts') or []
+        if not records:
+            return None
+        index = records_by_field(records, 'variable')
+        rows = index.get(previous['variable'], [])
+        if not rows:
+            return None
+        state = self._conversation()
+        if kind == 'used':
+            names = sorted(set(previous['result_models']))
+            state.response_scope_override = {}
+            self._record_route_decision('data_query', 1.0, 'conversation_state', 'models of previous successful result')
+            return 'The latest successful data result includes these models: ' + ', '.join(f'`{v}`' for v in names) + '.'
+        if kind == 'availability':
+            scope = dimension_scope(previous, DimensionEdit('model', 'clear'))
+            # Project models, not numbers; retain every other requested filter.
+            self._record_route_decision('data_query', 1.0, 'conversation_state', 'contextual model availability')
+            try:
+                selected = selected_rows(rows, scope, finite=is_finite_numeric_value,
+                                         model_matches=self._contextual_model_matches,
+                                         scenario_matches=self._contextual_scenario_matches)
+            except ValueError:
+                state.response_scope_override = {}
+                return 'No model availability could be verified because source observations conflict.'
+            names = sorted({display_model_label(r['modelName']) for r in selected
+                            if is_presentable_model_label(r['modelName'])})
+            scope['available_models'] = names
+            scope['reported_only'] = True
+            state.response_scope_override = scope
+            if not names:
+                return 'No models report finite observations within the retained variable, study, region, years and scenario filters.'
+            return (f'Models reporting `{scope["variable"]}` in the retained study, region, years and scenario filters '
+                    '(without restricting the model selection): ' + ', '.join(f'`{v}`' for v in names) +
+                    '. The previous numeric result has not been changed.')
+        # Resolve against exact labels from the variable catalogue and extractor,
+        # including registered display names, without scanning the full cache.
+        models = {str(r['modelName']) for r in rows if is_presentable_model_label(r.get('modelName'))}
+        models = {display_model_label(v) for v in models} | models
+        models.update(str(v) for v in (getattr(self.entity_extractor, 'available_models', []) or []) if isinstance(v, str))
+        scenarios = {str(r['scenario']) for r in rows if r.get('scenario')}
+        scenarios.update(str(v) for v in (getattr(self.entity_extractor, 'available_scenarios', []) or []) if isinstance(v, str))
+        try:
+            edit = parse_dimension_edit(query, models, scenarios)
+            if edit is None:
+                return None
+            scope = dimension_scope(previous, edit)
+        except ValueError as exc:
+            self._record_route_decision('data_query', 1.0, 'conversation_state', 'ambiguous contextual dimension edit')
+            state.response_scope_override = {}
+            return str(exc)
+        return self._render_contextual_scope(query, scope, dimension_kind=edit.dimension)
+
+    @staticmethod
+    def _contextual_model_matches(actual, wanted):
+        return actual.casefold() == str(wanted).casefold() or display_model_label(actual).casefold() == str(wanted).casefold()
+
+    @staticmethod
+    def _contextual_scenario_matches(actual, wanted):
+        return actual.casefold() == str(wanted).casefold() or (
+            str(wanted) in SCENARIO_FAMILY_PATTERNS and scenario_in_family(actual, wanted))
+
+    def _render_contextual_scope(self, query, scope, *, temporal_kind=None, dimension_kind=None):
+        temporal = temporal_kind is not None
+        # Shared strict selection/formatting for variable and temporal edits.
+        records = self.shared_resources.get("ts") or []
+        if not records:
+            return None
+        target = scope["variable"]
+        reason = (
+            "year change for previous question"
+            if temporal_kind == "range"
+            else "explicit contextual temporal edit"
+            if temporal
+            else "explicit contextual variable replacement"
+        )
+        if dimension_kind:
+            reason = "explicit contextual " + dimension_kind + " edit"
+        self._record_route_decision("data_query", 1.0, "conversation_state", reason)
+        state = self._conversation()
+        index = records_by_field(records, "variable")
+        matches = [v for v in index if v.casefold() == target.casefold()]
+        if len(matches) == 1:
+            scope["variable"] = matches[0]
+
+        def fail(message):
+            state.record_attempt(scope)
+            state.response_scope_override = dict(scope)
+            return message
+
+        if len(matches) != 1:
+            return fail(f"No data found for requested variable `{target}` in the loaded catalogue. No broader or previous variable was substituted.")
+        if not scope.get("workspace_code") or not (scope.get("region") or scope.get("regions")):
+            return fail("Please specify the study and region for the variable replacement. No alternative scope was substituted.")
+        model_matches = self._contextual_model_matches
+        scenario_matches = self._contextual_scenario_matches
+        try:
+            rows = selected_rows(index[matches[0]], scope, finite=is_finite_numeric_value,
+                                 model_matches=model_matches, scenario_matches=scenario_matches)
+        except ValueError:
+            return fail("No data found that can be verified: conflicting observations in the replacement scope.")
+        if not rows:
+            if dimension_kind:
+                return fail(f"No data found for requested {dimension_kind} selection {filter_description(scope, dimension_kind)} within the retained variable, study, region, years and other filters. No alternative scope was substituted.")
+            if temporal:
+                return fail(f"No data found for `{scope['variable']}` at {temporal_description(scope)} within the retained study, region and selected filters. No other year or scope was substituted.")
+            return fail(f"No data found for `{scope['variable']}` within the previous study, region, years and selected filters. No previous variable or other study was substituted.")
+        sections = [f"Changed variable to `{scope['variable']}`; retained study `{scope['workspace_code']}` and the previous geographic, temporal and explicitly selected model/scenario filters. Units and available series are resolved again for the new variable."]
+        if temporal:
+            sections = [f"Changed temporal selection to {temporal_description(scope)}; retained variable `{scope['variable']}`, study `{scope['workspace_code']}`, region and explicitly selected model/scenario filters. Available series and units are resolved again."]
+        if dimension_kind:
+            sections = [f"Changed {dimension_kind} selection to {filter_description(scope, dimension_kind)}; retained variable `{scope['variable']}`, study `{scope['workspace_code']}`, region, years and the other explicit filters."]
+        actual_scopes = []
+        years = set()
+        raw_regions = sorted({r['region'] for r in rows})
+        for wanted in scope.get("regions") or [scope.get("region")]:
+            if not any(r.casefold() == str(wanted).casefold() for r in raw_regions):
+                sections.append(f"No data for `{wanted}` in the replacement scope.")
+        for region in raw_regions:
+            subset = [r for r in rows if r['region'] == region]
+            table = format_time_series_data(subset, scope['variable'], region,
+                                            scope.get('start_year'), scope.get('end_year'), scope['workspace_code'])
+            actual = consume_resolved_scope()
+            if not actual or not has_numeric_result_table(table):
+                return fail("No data found after validating the replacement observations.")
+            available = {int(y) for r in subset for y in r['years']}
+            years.update(available)
+            if scope.get('requested_years'):
+                wanted = scope['requested_years']
+                missing = sorted(set(wanted) - available)
+                if missing:
+                    sections.append(f"`{region}` has no reported observation for: " + ", ".join(map(str, missing)) + ".")
+                table = table.replace(f"years `{min(wanted)}-{max(wanted)}`", "years `" + ", ".join(map(str, wanted)) + "`")
+            sections.append(table)
+            actual_scopes.append(actual)
+        # Keep the new request separate from observed coverage; never inherit
+        # old result_models, unit, variable_candidates or observed year bounds.
+        actual = dict(scope)
+        actual.update(result_models=sorted({m for s in actual_scopes for m in s.get('result_models', [])}),
+                      observed_years=sorted(years))
+        units = {s.get('unit') for s in actual_scopes if s.get('unit')}
+        if units:
+            actual['unit'] = next(iter(units)) if len(units) == 1 else 'multiple'
+        actual['result_scenarios'] = sorted({v for s in actual_scopes for v in s.get('scenarios', [])})
+        if scope['all_scenarios']:
+            actual['scenarios'] = actual['result_scenarios']
+        if dimension_kind:
+            # A requested comparison member can be absent even when others report.
+            for dim, observed, matcher in [('model', actual['result_models'], model_matches), ('scenario', actual['result_scenarios'], scenario_matches)]:
+                wanted = scope.get(dim + 's') or ([scope[dim]] if scope.get(dim) else [])
+                missing = [v for v in wanted if not any(matcher(a, v) for a in observed)]
+                if missing:
+                    sections.append('No reported result for requested ' + dim + ' selection(s): ' + ', '.join(f'`{v}`' for v in missing) + '. Remaining series are not a complete comparison.')
+        response = "\n\n".join(sections)
+        record_resolved_scope(**actual)
+        self._persist_last_entities(scope, response)
+        return self._append_relevant_links(response, query, self.last_entities, "data_query")
+
     def _route_single(
         self,
         query: str,
@@ -5069,6 +5698,17 @@ class MultiAgentManager:
         if self.clarification_context and self.clarification_context.get("agent_type") == "data_plotting":
             self.clarification_context["agent_type"] = "data_query"
             self.clarification_context.setdefault("entities", {})["action"] = "query"
+        # Pure scientific readouts must precede data/model extraction and the
+        # discrete-year guard. Keep active, attempted and pending scope intact.
+        scientific_kind = scientific_question_kind(original_user_query)
+        if scientific_kind:
+            state = self._conversation()
+            state.response_scope_override = {}
+            self.last_links = []
+            self._record_route_decision(
+                "general_qa", 1.0, "deterministic", "bounded scientific explanation",
+            )
+            return scientific_answer(scientific_kind, state.active_scope, state.attempted_scope)
         # A bare model name ("GCAM") with no pending choice or data question
         # to refine asks about the model.
         bare_model = self._bare_model_name(query)
@@ -5077,6 +5717,44 @@ class MultiAgentManager:
             q_lower = query.lower()
         available_models = getattr(self.entity_extractor, "available_models", []) or []
         plan = build_query_plan(query, available_models=available_models)
+        temporal_edit = self._contextual_temporal_edit_answer(original_user_query)
+        if temporal_edit is not None:
+            return temporal_edit
+        unknown_model = self._explicit_unknown_data_model(original_user_query)
+        if unknown_model:
+            self._record_route_decision(
+                "data_query", 1.0, "deterministic", "unknown explicit data model",
+            )
+            self._conversation().response_scope_override = {}
+            return (
+                f"I couldn't find the explicitly requested model `{unknown_model}` "
+                "in the loaded IAM PARIS model catalogue. Please check the model "
+                "name or ask which models are available. No other model was substituted."
+            )
+        requested_year = plan.year_filter
+        available_years = getattr(self.entity_extractor, "available_years", []) or []
+        if (
+            _looks_like_data_request(original_user_query)
+            and requested_year.explicit and not requested_year.is_latest
+            and requested_year.start_year is not None
+            and requested_year.start_year == requested_year.end_year
+            and available_years
+            and str(requested_year.start_year) not in {str(year) for year in available_years}
+        ):
+            self._record_route_decision(
+                "data_query", 1.0, "deterministic", "unsupported explicit year",
+            )
+            # "Set the year to 2090" edits the previous result: remember the failed
+            # period so a later "compare this result" cannot revert to old values.
+            attempted = self._unavailable_year_edit_scope(original_user_query, plan)
+            if attempted:
+                self._conversation().record_attempt(attempted)
+            self._conversation().response_scope_override = attempted
+            return (
+                f"No data found for the requested year {requested_year.start_year} "
+                "in the loaded IAM PARIS catalogue. No other year was substituted. "
+                "Ask which years are available for the requested scope."
+            )
         if re.search(r"\bdownload\b", q_lower) and re.search(
             r"\b(?:data|dataset|results)\b", q_lower,
         ):
@@ -5092,6 +5770,29 @@ class MultiAgentManager:
                 response + "\n\nI do not have a verified direct file-download URL. "
                 "Open the Results page and select the study whose data you need."
             )
+        scoped_discovery = self._explicit_workspace_discovery_answer(original_user_query, plan)
+        if scoped_discovery is not None:
+            return scoped_discovery
+        electricity_comparison = self._complete_electricity_comparison_answer(original_user_query, history, context)
+        if electricity_comparison is not None:
+            return electricity_comparison
+        bounded_comparison = self._bounded_model_scenario_comparison_answer(original_user_query, context)
+        if bounded_comparison is not None:
+            return bounded_comparison
+        temporal = self._bounded_temporal_discovery_answer(original_user_query, context)
+        if temporal is not None:
+            return temporal
+        variable_replacement = self._contextual_variable_replacement_answer(original_user_query)
+        if variable_replacement is not None:
+            return variable_replacement
+        dimension_edit = self._contextual_dimensions_answer(original_user_query)
+        if dimension_edit is not None:
+            return dimension_edit
+        # Do not let a generic contextual follow-up silently turn discrete years into a range.
+        if self.last_entities.get("requested_years") and (plan.followup or self._is_generic_followup(original_user_query)):
+            self._conversation().response_scope_override = {}
+            self._record_route_decision("data_query", 1.0, "deterministic", "discrete-year follow-up needs explicit scope")
+            return "Please restate the complete variable, region and requested years for this comparison. I will not convert the discrete years into a continuous range."
         previous_route = dict(getattr(self, "last_route_decision", {}) or {})
         navigation_followup = re.fullmatch(
             r"(?:and\s+)?what\s+about\s+(.+?)[?.!]?", query, re.IGNORECASE,
@@ -7092,7 +7793,9 @@ class MultiAgentManager:
         try:
             entities = (
                 {} if (self._is_conceptual_climate_question(query) or _looks_like_capability_question(query))
-                else self.entity_extractor.extract(query)
+                else self.entity_extractor.extract(
+                    _without_explicit_workspace_code(query, named_workspace)
+                )
             )
             self.logger.debug(f"Extracted entities: {entities}")
 
@@ -7538,11 +8241,12 @@ class MultiAgentManager:
             entities = self._repair_comparison_entities(query, entities)
             entities = self._split_named_variable_pair(original_user_query, entities)
 
-            if re.search(r"\b(world|global|globally)\b", ql):
+            region_text = _without_explicit_workspace_code(query, named_workspace).lower()
+            if re.search(r"\b(world|global|globally)\b", region_text) and not entities.get("regions"):
                 existing_region = str(entities.get("region") or "").strip()
                 # Only override when no region was resolved, or the resolved one
                 # is not literally present in the query (i.e. it was guessed).
-                if not existing_region or existing_region.lower() not in ql:
+                if not existing_region or existing_region.lower() not in region_text:
                     entities["region"] = "World"
             runtime_models = getattr(self.entity_extractor, "available_models", []) or []
             current_model = str(entities.get("model") or "").strip()

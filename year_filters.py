@@ -25,7 +25,7 @@ def is_latest_year_filter(start_year: Optional[int], end_year: Optional[int]) ->
 # earlier.  The selector will naturally return only reported years; rejecting a
 # valid four-digit upper bound instead leaves words such as ``through`` in the
 # variable matcher and can derail an otherwise grounded plot request.
-_YEAR = r"(?:19|20|21|22)\d{2}"
+_YEAR = r"(?:19|2\d)\d{2}"
 
 _SPOKEN_DECADES = {
     "twenty": 20,

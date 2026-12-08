@@ -162,12 +162,32 @@ def _build_workspace_entries(ts_data: list) -> list[dict]:
     return sorted(entries, key=lambda entry: str(entry["title"]).casefold())
 
 
+def _explicit_workspace_code_pattern(code: str) -> str:
+    """Match a dedicated catalogue-code clause, not a scenario word in prose."""
+    return (
+        rf"(?<![\w-])(?:in|within|from|for)\s+(?:the\s+)?{re.escape(code)}"
+        rf"(?![\w-])(?=\s*(?:[,;:.?!]|$|\b(?:study|workspace|show|give|list|compare|report|return)\b))"
+    )
+
+
+def _without_explicit_workspace_code(question: str, entry: dict | None) -> str:
+    """A catalogue-backed study code is not a region mention."""
+    code = str((entry or {}).get("code") or "")
+    if not code:
+        return question
+    return re.sub(rf"(?<![\w-]){re.escape(code)}(?![\w-])", " ", question, flags=re.I)
+
+
 def _matched_workspace(question: str, entries: list[dict]) -> dict | None:
     normalized_query = re.sub(r"[^a-z0-9]+", " ", str(question or "").casefold()).strip()
     allows_internal_code = bool(re.search(
         r"\b(?:study|workspace|results?|data\s+explorer|explainer)\b",
         normalized_query,
     ))
+    for entry in entries:
+        code = str(entry.get("code") or "")
+        if code and re.search(_explicit_workspace_code_pattern(code), str(question or ""), re.I):
+            return entry
     for entry in entries:
         values = [entry.get("title")]
         # Short internal codes such as ``net-zero`` are also ordinary query
@@ -1033,7 +1053,15 @@ def unknown_comparison_region(question: str, regions, models=(), scenarios=(), v
     clause = re.search(r"\b(?:for|in|between)\s+(.+)", str(question), re.I)
     if not clause:
         return None
-    location_text = re.split(r"\b(?:under|scenario)\b", clause.group(1), flags=re.I)[0]
+    # A comma may introduce the actual request rather than another place:
+    # "For India, show ..." is not a two-region comparison. Preserve real
+    # comma-separated locations, including unknown ones, before that boundary.
+    location_text = re.split(
+        r",\s*(?=(?:show|give|display|list|compare|retrieve|provide|fetch|report|plot|"
+        r"chart|graph|return|calculate)\b|for\s+(?:one|each|all|both|a)\s+models?\b)",
+        clause.group(1), maxsplit=1, flags=re.I,
+    )[0]
+    location_text = re.split(r"\b(?:under|scenario)\b", location_text, flags=re.I)[0]
     location_text = re.split(
         r"\b(?:in|at|from|after|before|by)\s+(?:19|20|21|22)\d{2}\b",
         location_text,
@@ -2750,8 +2778,11 @@ def _data_query_with_scope(
                 "Choose a reported indicator with `list variables`."
             )
         entities["variable"] = reported
+    scope_question = _without_explicit_workspace_code(
+        question, _matched_workspace(question, _workspace_entries(ts_data)),
+    )
     unknown_region = entities.get("unmatched_region") or unknown_comparison_region(
-        question, distinct_values(ts_data, "region"),
+        scope_question, distinct_values(ts_data, "region"),
         distinct_values(ts_data, "modelName"), distinct_values(ts_data, "scenario"),
         distinct_values(ts_data, "variable"),
     )
@@ -3253,11 +3284,12 @@ def _data_query(
     # to an aggregate code), and must be treated as scope rather than variable
     # evidence throughout every route below.
     region_candidates = sorted(distinct_values(ts_data, "region"))
+    region_question = _without_explicit_workspace_code(question, named_workspace)
     query_region_match = forced_region or extract_region_from_query(
-        question, region_dict, region_candidates
+        region_question, region_dict, region_candidates
     )
     query_region_mentions = region_mentions_from_query(
-        question,
+        region_question,
         region_dict,
         region_candidates,
         resolved_region=query_region_match or None,
@@ -5449,6 +5481,9 @@ def find_similar_available_variables(
         limit=3,
     )
 
+from scientific_integrity import comparable_unit, signed_percent, common_start_pairs
+
+
 def _normalize_display_unit(unit: object, variable: str = "") -> str:
     """Normalize harmless spelling variants without changing unit meaning."""
     value = re.sub(r"\s+", " ", str(unit or "").strip())
@@ -5468,7 +5503,7 @@ def _unit_dimension(unit: object) -> str:
     """
     value = _normalize_display_unit(unit).casefold()
     compact = re.sub(r"\s+", "", value)
-    if value == "n/a":
+    if not comparable_unit(value):
         return "unknown"
     if re.search(r"(?:^|[^a-z])(?:ej|pj|tj|gj|mj|kj)(?:[^a-z]|$)", value):
         return "energy"
@@ -5584,7 +5619,8 @@ def _analysis_sentence(intent: str, series: list, year: str, unit: str, subject:
             f"Only {year} is in the selected range, so a change cannot be computed; "
             "ask for a year range (for example `from 2020 to 2050`)."
         )
-    first_year = min(pair[2] for pair in pairs)
+    pairs, interval_note = common_start_pairs(pairs)
+    first_year = str(pairs[0][2])
     if intent == "phaseout":
         # Below 5% of its own starting level counts as phased out.
         done = [pair for pair in pairs if pair[1] <= 0.05 * abs(pair[0]) or pair[1] <= 0]
@@ -5593,13 +5629,13 @@ def _analysis_sentence(intent: str, series: list, year: str, unit: str, subject:
             more = f" and {len(done) - 3} more" if len(done) > 3 else ""
             return (
                 f"**By {year}, {subject} falls below 5% of its starting level in {len(done)} of "
-                f"{len(pairs)} series** ({names}{more})."
+                f"{len(pairs)} series** ({names}{more})." + interval_note
             )
         lowest = min(pairs, key=lambda pair: pair[1] / pair[0] if pair[0] else float("inf"))
         share = lowest[1] / lowest[0] * 100 if lowest[0] else 0.0
         return (
             f"**No series phases {subject} out by {year}** (below 5% of its starting level). "
-            f"The lowest is {share:.0f}% of its {lowest[2]} level ({_series_label(lowest[4], lowest[3])})."
+            f"The lowest is {share:.0f}% of its {lowest[2]} level ({_series_label(lowest[4], lowest[3])})." + interval_note
         )
     changes = sorted(
         (end - start) / abs(start) * 100 for start, end, *_rest in pairs if start
@@ -5613,11 +5649,11 @@ def _analysis_sentence(intent: str, series: list, year: str, unit: str, subject:
         falling = sum(1 for start, end, *_rest in pairs if end < start)
         return (
             f"**From {first_year} to {year}, {subject} rises in {rising} and falls in {falling} "
-            f"of {len(pairs)} series** (median change {median:+.0f}%)."
+            f"of {len(pairs)} series** (median change {signed_percent(median)})." + interval_note
         )
     return (
-        f"**Change from {first_year} to {year}:** median {median:+.0f}% across {len(changes)} series "
-        f"(range {changes[0]:+.0f}% to {changes[-1]:+.0f}%)."
+        f"**Change from {first_year} to {year}:** median {signed_percent(median)} across {len(changes)} series "
+        f"(range {signed_percent(changes[0])} to {signed_percent(changes[-1])})." + interval_note
     )
 
 
@@ -5634,7 +5670,7 @@ def _headline_summary(
     series in a reference year with the series that hold the extremes, the
     median, and for trajectories the median change since the first year.
     """
-    if not visible_groups or unit in ("", "multiple", "N/A"):
+    if not visible_groups or not comparable_unit(unit):
         return ""
     series = [
         (scenario, model, values)
@@ -5679,7 +5715,7 @@ def _headline_summary(
             start = float(own_values[first_year])
             change = ""
             if start:
-                change = f" ({(value - start) / abs(start) * 100:+.0f}%)"
+                change = f" ({signed_percent((value - start) / abs(start) * 100)})"
             return (
                 f"{variable}{place} goes from {format_number(start)} in {first_year} to "
                 f"{format_number(value)} {unit} in {year}{change} "
@@ -5717,7 +5753,7 @@ def _headline_summary(
             changes.sort()
             mid = len(changes) // 2
             median_change = changes[mid] if len(changes) % 2 else (changes[mid - 1] + changes[mid]) / 2
-            sentence += f" Median change since {first_year}: {median_change:+.0f}%."
+            sentence += f" Median change since {first_year}: {signed_percent(median_change)}."
     return sentence
 
 
@@ -5913,7 +5949,13 @@ def format_time_series_data(
     if not visible_groups:
         place = f" in {region}" if region else ""
         period = _year_scope_text(selected_years)
-        return f"No data found for variable '{variable}'{place} for the requested period ({period})."
+        available = sorted(set(all_years), key=int)
+        note = (
+            " Reported years for this scope: " + ", ".join(available[:25])
+            + (" (additional years omitted)." if len(available) > 25 else ".")
+            if available else ""
+        )
+        return f"No data found for variable '{variable}'{place} for the requested period ({period})." + note
 
     # When one physical dimension clearly dominates, do not silently mix a
     # conflicting outlier into the same table. Unknown units are retained; a
@@ -5981,6 +6023,11 @@ def format_time_series_data(
         f"years `{_year_scope_text(selected_years)}`\n"
     )
     response += f"Unit: `{unit_scope}`\n\n"
+    comparable = comparable_unit(unit_scope)
+    if not comparable:
+        response += ("Note: units are mixed, missing or ambiguous; numerical comparisons, "
+                     "aggregate statistics and extrema across series are not justified. "
+                     "Source values are shown with their reported units.\n\n")
     if excluded_groups:
         excluded = ", ".join(
             f"`{model} - {scenario}` ({unit})"
@@ -6004,7 +6051,8 @@ def format_time_series_data(
             ordered_group_keys,
             visible_groups,
             display_limit,
-            _reference_year([values for _records, values in visible_groups.values()], selected_years),
+            _reference_year([values for _records, values in visible_groups.values()], selected_years)
+            if comparable else None,
         )
         displayed_count = len(displayed_keys)
         model_label = "model" if len(raw_models) == 1 else "models"
@@ -6021,6 +6069,8 @@ def format_time_series_data(
                 if shown_models == len(raw_models)
                 else f"{shown_models} of {len(raw_models)} models and the highest and lowest values included"
             )
+            if not comparable:
+                coverage = f"{shown_models} of {len(raw_models)} models represented; no cross-unit extrema selected"
             response += (
                 f"Showing {displayed_count} of {total_series} series ({coverage}), "
                 "ordered by model and scenario. "
