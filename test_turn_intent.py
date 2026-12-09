@@ -256,3 +256,28 @@ class ManagerExclusionsAndReset(unittest.TestCase):
         manager, answers = self.ask(self.FIRST, 'And in 2030?')
         self.assertEqual(self.region(manager), 'USA')
         self.assertEqual(manager.last_turn_intent.carry, 'none')
+
+
+class ManagerValuesVersusAvailability(unittest.TestCase):
+    """Commit 4: a request for values is answered with values, not yes/no."""
+
+    from test_natural_scientific_queries import ManagerRegressions as _Fixture
+    setUpClass = classmethod(_Fixture.setUpClass.__func__)
+    tearDownClass = classmethod(_Fixture.tearDownClass.__func__)
+    ask = _Fixture.ask
+
+    def test_reported_values_question_returns_values(self):
+        manager, (answer,) = self.ask(
+            'What is the reported Emissions|CO2 for USA during 2050 in the net-zero study? Keep the models separate.')
+        self.assertFalse(answer.lstrip().startswith(('Yes.', 'No.')))
+        self.assertIn('4,000', answer)
+        self.assertEqual(manager.last_turn_intent.grouping, ('model',))
+
+    def test_existence_questions_keep_yes_no(self):
+        _, (answer,) = self.ask('Is Emissions|CO2 reported for USA?')
+        self.assertTrue(answer.startswith('Yes.'))
+
+    def test_listing_questions_keep_lists(self):
+        _, (answer,) = self.ask('Which scenarios have Emissions|CO2 data for USA?')
+        self.assertIn('CP_EI', answer)
+        self.assertNotIn('4,000', answer)

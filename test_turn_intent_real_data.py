@@ -81,5 +81,40 @@ class RealCacheTurnIntent(RealCacheManager):
         self.assertNotEqual(manager.response_entities().get('region'), 'JPN')
 
 
+    NUMERIC = {  # case id: (topic wording, catalogue variable, region wording, record region, year)
+        'B011': ('methane emissions', 'Emissions|CH4', 'World', 'World', 2025),
+        'B014': ('methane emissions', 'Emissions|CH4', 'India', 'IND', 2050),
+        'B041': ('GDP at market exchange rates', 'GDP|MER', 'World', 'World', 2025),
+        'B053': ('installed wind power capacity', 'Capacity|Electricity|Wind', 'China', 'CHN', 2035),
+        'B071': ('electricity generation', 'Secondary Energy|Electricity', 'World', 'World', 2025),
+        'B083': ('final energy from liquid fuels', 'Final Energy|Liquids', 'China', 'CHN', 2035),
+        'B092': ('total final energy consumption', 'Final Energy', 'EU', 'EU', 2040),
+    }
+
+    def test_numeric_requests_return_values_checked_against_raw_records(self):
+        import re
+        for case, (topic, variable, region_text, region, year) in self.NUMERIC.items():
+            question = f'What is the reported {topic} for {region_text} during {year}? Keep the models separate.'
+            with self.subTest(case=case):
+                manager, (answer,) = self.ask(question)
+                self.assertFalse(answer.lstrip().startswith(('Yes.', 'No.')), answer[:120])
+                scope = manager.response_entities()
+                self.assertEqual(scope.get('variable'), variable)
+                rows = [row for row in re.findall(r'^\| ([^|]+?) \| ([^|]+?) \| ([-\d.,]+) \| ([^|]+?) \|$',
+                                                  answer, re.M) if row[0] != 'Model']
+                self.assertTrue(rows, answer[:400])
+                workspace = scope.get('workspace_code')
+                for model, scenario, shown, unit in rows:
+                    shown_value = float(shown.replace(',', ''))
+                    raw = [r for r in self.raw if r.get('workspace_code') == workspace and r.get('variable') == variable
+                           and r.get('scenario') == scenario
+                           and str(r.get('unit')).replace('/yr', '/y') == unit.replace('/yr', '/y')
+                           and str(r.get('region')).casefold() in {region.casefold(), region_text.casefold()}
+                           and (r.get('years') or {}).get(str(year)) is not None]
+                    self.assertTrue(any(abs(float(r['years'][str(year)]) - shown_value)
+                                        <= max(0.01, abs(shown_value) * 5e-4) for r in raw),
+                                    f'{case}: {model} {scenario} {shown} not in raw records')
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -65,7 +65,7 @@ from scientific_intent import scientific_intent
 from scientific_binding import Binding, scientific_request, bind_scientific_resolved, binding_message
 from scientific_calculation import calculate_scientific, calculation_message, scientific_metadata
 from natural_scientific import NaturalScientific, natural_scientific
-from turn_intent import EXPLAIN, TurnCatalogue, TurnIntent, current_turn_intent, safe_interpret, turn_intent_scope
+from turn_intent import EXPLAIN, RETRIEVE, TurnCatalogue, TurnIntent, current_turn_intent, safe_interpret, turn_intent_scope
 from canonical_identity import (
     cache_identity,
     identity_index,
@@ -376,6 +376,12 @@ def _is_scenario_assumptions_concept_question(query: str) -> bool:
         and re.search(r"\b(?:affect|change|influence|shape|impact)\b", text)
         and re.search(r"\b(?:iam|model|output|result|pathway)s?\b", text)
     )
+
+
+def _values_requested() -> bool:
+    """The turn intent asks for reported values: no availability answer fulfils it."""
+    intent = current_turn_intent()
+    return intent is not None and intent.operation == RETRIEVE
 
 
 def _negative_emissions_value_answer(q_lower: str) -> str:
@@ -6016,6 +6022,9 @@ class MultiAgentManager:
             q_lower = query.lower()
         available_models = getattr(self.entity_extractor, "available_models", []) or []
         plan = build_query_plan(query, available_models=available_models)
+        if plan.intent == "availability" and _values_requested():
+            # The turn intent is authoritative: reported values were asked for.
+            plan = replace(plan, intent="answer")
         temporal_edit = self._contextual_temporal_edit_answer(original_user_query)
         if temporal_edit is not None:
             return temporal_edit
@@ -7532,7 +7541,7 @@ class MultiAgentManager:
                     response, original_user_query, ranked_scope, "data_query",
                 )
 
-        if not scope_patch and _looks_like_category_list_request(query, "variables") and _looks_like_plot_request(query):
+        if not scope_patch and not _values_requested() and _looks_like_category_list_request(query, "variables") and _looks_like_plot_request(query):
             agent = self.agents.get("data_query")
             if not agent:
                 return "Sorry, the requested agent is not available."
@@ -7540,7 +7549,7 @@ class MultiAgentManager:
             self._record_route_decision("data_query", 0.95, "deterministic", "plot variable discovery request")
             response = agent.handle(query, history)
             return self._append_relevant_links(response, query, {}, "data_query")
-        if not scope_patch and _looks_like_category_list_request(query, "models") and not was_contextual_followup:
+        if not scope_patch and not _values_requested() and _looks_like_category_list_request(query, "models") and not was_contextual_followup:
             self.last_entities = {}
             sector_answer = self._models_covering_topic_answer(query)
             if sector_answer is not None:
@@ -7565,7 +7574,7 @@ class MultiAgentManager:
             response = agent.handle(query, history)
             response = self._maybe_add_followup_guidance(response, query, "data_query")
             return self._append_relevant_links(response, query, {}, "data_query")
-        if not scope_patch and _looks_like_category_list_request(query, "variables"):
+        if not scope_patch and not _values_requested() and _looks_like_category_list_request(query, "variables"):
             agent = self.agents.get("data_query")
             if not agent:
                 return "Sorry, the requested agent is not available."
@@ -7573,7 +7582,7 @@ class MultiAgentManager:
             self._record_route_decision("data_query", 0.95, "deterministic", "variable availability request")
             response = agent.handle(query, history)
             return self._append_relevant_links(response, query, {}, "data_query")
-        if not scope_patch and _looks_like_category_list_request(query, "regions"):
+        if not scope_patch and not _values_requested() and _looks_like_category_list_request(query, "regions"):
             agent = self.agents.get("data_query")
             if not agent:
                 return "Sorry, the requested agent is not available."
@@ -8813,9 +8822,10 @@ class MultiAgentManager:
         if intent is not None:
             # Explicit user constraints precede inferred context.
             self._apply_turn_constraints(intent)
-            if (intent.excluded or intent.carry == "reset") and intent.routed_text:
-                # The existing parsers never see the excluded entity or the
-                # reset preamble ("Now a separate question:").
+            if (intent.excluded or intent.carry == "reset" or intent.grouping) and intent.routed_text:
+                # The existing parsers never see the excluded entity, the
+                # reset preamble ("Now a separate question:") or an output
+                # instruction ("keep the models separate") as scope.
                 routed_query = intent.routed_text
         try:
             # A scenario code typed verbatim ("scenario Baseline") is matched
@@ -8888,7 +8898,8 @@ class MultiAgentManager:
             return self._explanation_answer(intent, history)
 
         # Exact availability precedes translation, intent splitting and classifier routing.
-        availability = route_availability(self, query, history, model_allowed=is_presentable_model_label)
+        availability = None if _values_requested() else route_availability(
+            self, query, history, model_allowed=is_presentable_model_label)
         if availability is not None:
             self.unresolved_model_request = None
             return availability
@@ -8947,25 +8958,32 @@ class MultiAgentManager:
                 shared_scope["models"] = list(parent_plan.mentioned_models)
                 shared_scope.pop("model", None)
             context: Dict[str, Any] = {"last_entities": shared_scope} if shared_scope else {}
-            for idx, subq in enumerate(subqueries, start=1):
-                routed_subq = subq
-                prior_entities = dict(context.get("last_entities") or {})
-                if prior_entities and re.search(
-                    r"\b(?:it|its|this|that|these|those|them|their|the\s+model|the\s+result)\b",
-                    subq,
-                    flags=re.IGNORECASE,
-                ):
-                    routed_subq = self._compose_contextual_query(subq, prior_entities)
-                resp = self._route_single(routed_subq, history, context=context)
-                responses.append(f"**{idx}. {subq}**\n{resp}")
-                # The structured state persisted by the completed segment is
-                # authoritative. Re-extracting only the raw subquery can erase
-                # model/region context resolved by deterministic routing.
-                if self.last_entities:
-                    context["last_entities"] = dict(self.last_entities)
-            return "\n\n".join(responses)
+            # The turn intent describes the whole turn, not one segment of it.
+            with turn_intent_scope(None):
+                return self._route_segments(subqueries, history, context)
 
         return self._route_single(query, history, context={"last_entities": self.last_entities})
+
+    def _route_segments(self, subqueries, history, context) -> str:
+        """Route each segment of a multi-intent turn in order."""
+        responses = []
+        for idx, subq in enumerate(subqueries, start=1):
+            routed_subq = subq
+            prior_entities = dict(context.get("last_entities") or {})
+            if prior_entities and re.search(
+                r"\b(?:it|its|this|that|these|those|them|their|the\s+model|the\s+result)\b",
+                subq,
+                flags=re.IGNORECASE,
+            ):
+                routed_subq = self._compose_contextual_query(subq, prior_entities)
+            resp = self._route_single(routed_subq, history, context=context)
+            responses.append(f"**{idx}. {subq}**\n{resp}")
+            # The structured state persisted by the completed segment is
+            # authoritative. Re-extracting only the raw subquery can erase
+            # model/region context resolved by deterministic routing.
+            if self.last_entities:
+                context["last_entities"] = dict(self.last_entities)
+        return "\n\n".join(responses)
 
     def get_agent_names(self) -> List[str]:
         """Return the list of available agent names."""

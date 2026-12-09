@@ -4276,8 +4276,15 @@ def _data_query_scoped(
                 f"or ask `list regions` to see all options."
             )
 
+    # The turn intent, when it settled the operation, is authoritative: a
+    # request for values or a calculation is never answered with yes/no
+    # ("What is the reported X in 2040?" contains "is" and "reported").
+    from turn_intent import CALCULATE, COMPARE, EXPLAIN, RETRIEVE, current_turn_intent
+    _turn = current_turn_intent()
+    _values_turn = _turn is not None and _turn.operation in (RETRIEVE, CALCULATE, COMPARE, EXPLAIN)
     availability_question = bool(
-        not re.search(r"\bwhat\s+(?:does|do)\b", q)
+        not _values_turn
+        and not re.search(r"\bwhat\s+(?:does|do)\b", q)
         and re.search(r"\b(?:does|do|is|are|can)\b", q)
         and re.search(
             r"\b(?:report|reports|reported|have|has|include|includes|"
