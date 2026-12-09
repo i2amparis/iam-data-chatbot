@@ -8809,13 +8809,52 @@ class MultiAgentManager:
         self.last_turn_intent = intent
         if intent is not None:
             self.logger.debug("turn intent: %s", intent.summary())
+        routed_query = query
+        if intent is not None:
+            # Explicit user constraints precede inferred context.
+            self._apply_turn_constraints(intent)
+            if (intent.excluded or intent.carry == "reset") and intent.routed_text:
+                # The existing parsers never see the excluded entity or the
+                # reset preamble ("Now a separate question:").
+                routed_query = intent.routed_text
         try:
             # A scenario code typed verbatim ("scenario Baseline") is matched
             # exactly for the whole turn; family wording keeps the family.
             with exact_scenario_scope(str(query or ""), scenarios, user_turn=True), turn_intent_scope(intent):
-                return self._route_query_turn(query, history)
+                return self._route_query_turn(routed_query, history)
         finally:
             TURN_ANALYSIS_INTENT.reset(token)
+
+    _PLURAL_DIMENSION = {"region": "regions", "model": "models", "scenario": "scenarios", "variable": "variables"}
+
+    def _apply_turn_constraints(self, intent: TurnIntent) -> None:
+        """Reset and exclusion stated in this turn, applied to the carried scope."""
+        if intent.carry == "reset":
+            # "Now a separate question": nothing of the previous topic is carried.
+            self.last_entities = {}
+            self.previous_entities = None
+            self.last_attempted_entities = {}
+            self.clarification_context = None
+            self.unresolved_model_request = None
+            self.last_result_models = []
+            return
+        if not intent.excluded:
+            return
+        scope = dict(self.last_entities or {})
+        changed = False
+        for dimension in intent.excluded:
+            for key in (dimension, self._PLURAL_DIMENSION.get(dimension)):
+                value = scope.get(key) if key else None
+                if isinstance(value, str) and intent.is_excluded(dimension, value):
+                    scope.pop(key)
+                    changed = True
+                elif isinstance(value, list):
+                    kept = [v for v in value if not intent.is_excluded(dimension, v)]
+                    if len(kept) != len(value):
+                        scope[key] = kept
+                        changed = True
+        if changed:
+            self.last_entities = scope
 
     def _turn_catalogue(self) -> TurnCatalogue:
         resources = getattr(self, "shared_resources", None) or {}

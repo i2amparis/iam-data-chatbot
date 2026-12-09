@@ -219,3 +219,40 @@ class ManagerExplanations(unittest.TestCase):
         with patch('manager.safe_interpret', return_value=None):
             _, without = self.ask(*queries)
         self.assertEqual(with_intent, without)
+
+
+class ManagerExclusionsAndReset(unittest.TestCase):
+    """Commit 3: an excluded entity is never selected; a reset carries nothing."""
+
+    from test_natural_scientific_queries import ManagerRegressions as _Fixture
+    setUpClass = classmethod(_Fixture.setUpClass.__func__)
+    tearDownClass = classmethod(_Fixture.tearDownClass.__func__)
+    ask = _Fixture.ask
+
+    FIRST = 'Show Emissions|CO2 for USA in 2050 in the net-zero study.'
+
+    def region(self, manager):
+        return (manager.response_entities() or {}).get('region')
+
+    def test_reset_turn_equals_a_fresh_question(self):
+        question = 'Emissions|CO2 values for World in 2030 for model GCAM in the net-zero study.'
+        manager, answers = self.ask(self.FIRST, 'Now a separate question: ' + question)
+        self.assertEqual(manager.last_turn_intent.carry, 'reset')
+        _, (fresh,) = self.ask(question)
+        self.assertEqual(answers[-1], fresh)
+
+    def test_excluded_region_is_not_carried(self):
+        manager, answers = self.ask(self.FIRST, 'Leave the USA data aside. What about 2030?')
+        self.assertNotEqual(self.region(manager), 'USA')
+        self.assertNotIn('in USA', answers[-1])
+
+    def test_excluded_region_is_not_selected_from_the_text(self):
+        manager, (answer,) = self.ask('Leave the USA data aside and show Emissions|CO2 for World in 2050 '
+                                      'in the net-zero study.')
+        self.assertEqual(self.region(manager), 'World')
+        self.assertNotIn('USA', answer)
+
+    def test_legitimate_follow_up_still_inherits(self):
+        manager, answers = self.ask(self.FIRST, 'And in 2030?')
+        self.assertEqual(self.region(manager), 'USA')
+        self.assertEqual(manager.last_turn_intent.carry, 'none')

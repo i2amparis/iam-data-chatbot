@@ -61,6 +61,25 @@ class RealCacheTurnIntent(RealCacheManager):
                 manager, (answer,) = self.ask(concept)
                 self.assert_explanation(manager, answer, code)
 
+    def test_reset_turn_equals_fresh_and_follow_up_inherits(self):
+        turns = SESSIONS['C08'][0]
+        manager, answers = self.ask(*turns)
+        _, (fresh,) = self.ask('Nitrous oxide emissions for France in 2040.')
+        self.assertEqual(answers[1], fresh)
+        scope = manager.response_entities()
+        self.assertEqual((scope.get('variable'), scope.get('region'), scope.get('start_year')),
+                         ('Emissions|N2O', 'FRA', 2060))
+
+    def test_exclusions_in_a_session(self):
+        manager, answers = self.ask('Show Emissions|CO2 for Japan in 2035.',
+                                    'Leave Japan aside and show it for the EU.',
+                                    'Ignore France and show Emissions|CO2 for India in 2035.')
+        self.assertTrue(answers[1].startswith('### Emissions|CO2 in EU'))
+        self.assertTrue(answers[2].startswith('### Emissions|CO2 in IND'))
+        self.assertNotIn('FRA', answers[2])
+        manager, answers = self.ask('Show Emissions|CO2 for Japan in 2035.', 'Leave Japan aside. What about 2040?')
+        self.assertNotEqual(manager.response_entities().get('region'), 'JPN')
+
 
 if __name__ == '__main__':
     unittest.main()
