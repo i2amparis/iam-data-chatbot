@@ -73,7 +73,7 @@ _NAVIGATION_REASON = re.compile(
 )
 _OTHER_REASON = re.compile(r"greeting|small talk|unrecognized input|yes/no without active", re.IGNORECASE)
 _CLARIFICATION_REASON = re.compile(
-    r"clarification|needs variable|needs explicit scope|named without a variable|ambiguous|"
+    r"clarification|needs variable|needs a named|needs explicit scope|named without a variable|ambiguous|"
     r"unresolved|request: clarify|exact binding: (?:ambiguous|missing)|without active clarification",
     re.IGNORECASE,
 )
@@ -245,7 +245,7 @@ def _same(dimension: str, left: str, right: str) -> bool:
 _ASKED = (
     ("workspace_code", re.compile(r"choose a study|name (?:a|the|another) study|which study", re.I)),
     ("variable", re.compile(r"provide the variable|which variable|name (?:a|the) variable|asks? for a variable", re.I)),
-    ("region", re.compile(r"which region|name (?:a|the) region", re.I)),
+    ("region", re.compile(r"which region|name (?:a|the) region|choose a (?:loaded )?region", re.I)),
     ("model", re.compile(r"which model|name (?:a|the) model", re.I)),
     ("scenario", re.compile(r"which scenario|name (?:a|the) scenario", re.I)),
 )

@@ -35,6 +35,8 @@ class Delivered(unittest.TestCase):
             ("You asked for the exact scenario `Baseline` only. Which variable?",
              {"agent": "data_query", "reason": "exact scenario named without a variable"}, None, af.CLARIFICATION),
             ("I could not find data for `Emissions|CO2` in `XYZ`.", DATA, None, af.NO_DATA),
+            ("Left aside as requested: model `GCAM`. No values were retrieved.",
+             {"agent": "data_query", "reason": "model exclusion needs a named model"}, None, af.CLARIFICATION),
             ("", DATA, None, af.EMPTY),
         ]
         for answer, route, clarification, expected in cases:
@@ -139,6 +141,12 @@ class Clarifications(unittest.TestCase):
                            "Closest valid options: region `EU`.", self.ROUTE,
                            clarification={"missing_dimension": "region"})
         self.assertEqual(result.status, af.MISMATCH)
+        self.assertEqual(result.mismatches, (af.CLARIFICATION_OF_TYPED,))
+
+    def test_a_region_prompt_for_a_typed_region_is_a_mismatch(self):
+        result = af.assess(read('What is the value of Emissions|CO2 for EU in 2040?'),
+                           "I couldn't find `with the models kept` as a region. Please choose a loaded region.",
+                           self.ROUTE)
         self.assertEqual(result.mismatches, (af.CLARIFICATION_OF_TYPED,))
 
     def test_a_clarification_without_a_named_dimension_is_unverified(self):
