@@ -318,3 +318,29 @@ class ManagerExactScenario(unittest.TestCase):
     def test_called_code_excludes_sentence_punctuation(self):
         intent = read('Only the exact scenario called Baseline.')
         self.assertEqual(intent.scope['scenario'].value, 'Baseline')
+
+
+class ScenarioCodeCase(unittest.TestCase):
+    """A verbatim code wins over a case variant; a case variant of a family
+    label is read as the family, as routing reads it."""
+
+    WITH_LOWER = TurnCatalogue(**{**CATALOGUE.__dict__,
+                                  'scenarios': CATALOGUE.scenarios | {'baseline'}})
+
+    def test_typed_codes_prefer_verbatim_case_whatever_the_set_order(self):
+        from natural_scientific import typed_codes
+        for values in (['baseline', 'Baseline', 'PR_Baseline'], ['Baseline', 'baseline', 'PR_Baseline']):
+            with self.subTest(values=values):
+                self.assertEqual(typed_codes('scenario Baseline', values, label='scenario')[0][0], 'Baseline')
+                self.assertEqual(typed_codes('scenario baseline', values, label='scenario')[0][0], 'baseline')
+
+    def test_exact_and_family_scenario_readings(self):
+        cases = {
+            'Show Emissions|CO2 for World in 2050, scenario Baseline.': ('Baseline', True),
+            'Report Final Energy|Liquids for EU in 2025 under baseline scenarios.': ('Baseline', False),
+            'Show Emissions|CO2 for World in 2050 for all baseline scenarios.': ('Baseline', False),
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                scope = interpret_turn(text, self.WITH_LOWER).scope['scenario']
+                self.assertEqual((scope.value, scope.exact), expected)

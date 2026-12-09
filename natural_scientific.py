@@ -94,21 +94,29 @@ def _named_models(text: str, names, taken) -> list[tuple[str, tuple[int, int]]]:
 def _codes(text: str, values, taken, *, label: str) -> list[tuple[str, tuple[int, int]]]:
     """Whole catalogue codes typed in the text (``Baseline`` is not in ``PR_Baseline``).
 
-    Exact case anywhere; another case only next to the dimension word.
+    Exact case anywhere; another case only next to the dimension word. A
+    verbatim code wins over a code that differs only in case (``Baseline``
+    typed is ``Baseline``, never ``baseline``), and the order does not depend
+    on set iteration.
     """
     found = []
-    for value in sorted({v for v in values if isinstance(v, str) and v.strip()}, key=len, reverse=True):
-        pattern = r"(?<![A-Za-z0-9_\-|])" + re.escape(value) + r"(?![A-Za-z0-9_\-|])"
-        for match in re.finditer(pattern, text, re.IGNORECASE):
-            span = match.span()
-            if _overlaps(span, taken) or _overlaps(span, [s for _, s in found]):
-                continue
-            beside = bool(
-                re.search(rf"\b{label}s?\s*[:=]?\s*$", text[:span[0]], re.IGNORECASE)
-                or re.match(rf"\s+{label}s?\b", text[span[1]:], re.IGNORECASE)
-            )
-            if match.group(0) == value or beside:
-                found.append((value, span))
+    ordered = sorted({v for v in values if isinstance(v, str) and v.strip()}, key=lambda v: (-len(v), v))
+    for exact_case in (True, False):
+        for value in ordered:
+            pattern = r"(?<![A-Za-z0-9_\-|])" + re.escape(value) + r"(?![A-Za-z0-9_\-|])"
+            for match in re.finditer(pattern, text, re.IGNORECASE):
+                if (match.group(0) == value) != exact_case:
+                    continue
+                span = match.span()
+                if _overlaps(span, taken) or _overlaps(span, [s for _, s in found]):
+                    continue
+                beside = bool(
+                    re.search(rf"\b{label}s?\s*[:=]?\s*$", text[:span[0]], re.IGNORECASE)
+                    or re.match(rf"\s+{label}s?\b", text[span[1]:], re.IGNORECASE)
+                )
+                if exact_case or beside:
+                    found.append((value, span))
+    found.sort(key=lambda item: (-len(item[0]), item[0], item[1]))
     return found
 
 

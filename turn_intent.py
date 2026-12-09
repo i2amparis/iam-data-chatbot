@@ -27,6 +27,7 @@ from canonical_aliases import (
     exact_catalogue_variables_in_query,
     exact_scenario_request,
     preferred_variable_from_query,
+    SCENARIO_FAMILY_PATTERNS,
     regions_equivalent,
 )
 from natural_scientific import typed_codes, typed_models, typed_units, typed_workspaces
@@ -292,6 +293,19 @@ def _definitional_subject(text: str) -> str | None:
 
 # --- the interpretation -------------------------------------------------------
 
+_FAMILY_KEYS = {label.casefold(): label for label in SCENARIO_FAMILY_PATTERNS}
+
+
+def _exact_scenario_code(text: str, code: str, scenarios) -> bool:
+    """Whether a typed scenario code is meant exactly, as routing decides it
+    (``canonical_aliases.exact_family_labels``): a code that only differs in
+    case from a family label (``baseline``) is read as the family."""
+    label = _FAMILY_KEYS.get(code.casefold())
+    if label is not None and label != code:
+        return False
+    return exact_scenario_request(text, code, scenarios)
+
+
 def interpret_turn(
     text: str,
     catalogue: TurnCatalogue,
@@ -447,7 +461,7 @@ def interpret_turn(
     scenario_codes = typed_codes(routed, catalogue.scenarios, taken, label="scenario")
     exact_codes = list(dict.fromkeys(
         code for code, _ in scenario_codes
-        if exact_scenario_request(routed, code, catalogue.scenarios)
+        if _exact_scenario_code(routed, code, catalogue.scenarios)
     ))
     if called and called.group("code") in catalogue.scenarios:
         exact_codes = [called.group("code")] + [c for c in exact_codes if c != called.group("code")]
