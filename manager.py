@@ -63,7 +63,15 @@ from model_availability import route_availability
 from scientific_intent import scientific_intent
 from scientific_binding import Binding, scientific_request, bind_scientific_resolved, binding_message
 from scientific_calculation import calculate_scientific, calculation_message, scientific_metadata
-from canonical_identity import cache_identity, identity_index
+from canonical_identity import (
+    cache_identity,
+    identity_index,
+    model_candidate_message,
+    model_source_choice_message,
+    resolve_availability_models,
+    source_model_triples,
+    versions_compatible,
+)
 from electricity_comparison import parse_electricity_comparison
 from contextual_variable import replacement_target, replacement_scope, selected_rows
 from contextual_year import parse_temporal_edit, temporal_scope, temporal_description
@@ -1308,6 +1316,7 @@ class MultiAgentManager:
         scope: Optional[Dict[str, Any]] = None,
         *,
         strict_workspace: bool = False,
+        workspace_hint: str = "",
     ) -> Optional[str]:
         """Project requested dimensions from the runtime availability matrix.
 
@@ -1315,12 +1324,20 @@ class MultiAgentManager:
         is a filter.  Keeping those roles separate prevents a stale singular
         scenario/model from narrowing a plural comparison and makes contextual
         pronouns reuse the exact prior variable scope.
+
+        ``workspace_hint`` is a study the question names explicitly: rows come
+        from that study only, while the other filters are still read from the
+        question (``strict_workspace`` instead takes every filter from scope).
         """
         metadata = self.shared_resources.get("metadata")
         entities = dict(scope or {})
         workspace = str(entities.get("workspace_code") or "") if strict_workspace else ""
-        if metadata is None and not workspace:
+        rows_workspace = workspace or str(workspace_hint or "").strip()
+        if metadata is None and not rows_workspace:
             return None
+        if workspace_hint and not workspace:
+            # "eu-headed" names a study, not the region EU.
+            query = _without_explicit_workspace_code(query, {"code": rows_workspace})
 
         all_variables = sorted(getattr(metadata, "all_variables", set()) or [])
         carried_variable = str(entities.get("variable") or "").strip()
@@ -1341,8 +1358,8 @@ class MultiAgentManager:
             return None
         # The global availability matrix does not preserve workspace identity.
         # For a bounded study use the requested variable and actual records.
-        info = metadata.get_available_for_variable(variable) if metadata is not None and not workspace else {}
-        resolved = variable if workspace else info.get("variable")
+        info = metadata.get_available_for_variable(variable) if metadata is not None and not rows_workspace else {}
+        resolved = variable if rows_workspace else info.get("variable")
         if not resolved:
             return None
 
@@ -1356,8 +1373,8 @@ class MultiAgentManager:
         rows: List[Dict[str, Any]] = []
         matrix = getattr(metadata, "availability_matrix", {}) or {}
         region_map = matrix.get(resolved, {}) if isinstance(matrix, dict) else {}
-        if workspace:
-            for record in records_by_field(self.shared_resources.get("ts") or [], "workspace_code").get(workspace, []):
+        if rows_workspace:
+            for record in records_by_field(self.shared_resources.get("ts") or [], "workspace_code").get(rows_workspace, []):
                 if record.get("variable") != resolved:
                     continue
                 years = {int(key) for key, value in record.items()
@@ -1427,7 +1444,48 @@ class MultiAgentManager:
             query, available_models=all_models,
         ).mentioned_models)
         if not mentioned_models:
-            mentioned_models = list(resolve_model_candidates(query, all_models))
+            # A named model that does not report this variable is still a
+            # filter: keep it (giving no data) rather than widening to all models.
+            source_models = sorted(
+                str(name) for name in records_by_field(
+                    self.shared_resources.get("ts") or [], "modelName",
+                ) if str(name or "").strip()
+            )
+            mentioned_models = list(build_query_plan(
+                query, available_models=source_models,
+            ).mentioned_models)
+        if not mentioned_models:
+            # "from model ICES-XPS": an explicitly named model that matches no
+            # source name stays a filter (resolved below, asked or no data).
+            named = re.search(
+                r"\b(?:from|for|of|by|with|using)\s+(?:the\s+)?model\s+"
+                r"([^\s?,;]+(?:\s+v?\d+(?:\.\d+)*)?)",
+                query, re.I,
+            )
+            if named:
+                mentioned_models = [named.group(1).strip()]
+        if not mentioned_models:
+            guessed = sorted({str(m) for m in resolve_model_candidates(query, all_models)})
+            if len(guessed) > 1:
+                # A family-like wording covering several source models is never
+                # combined into one filter.
+                self._record_route_decision(
+                    "data_query", 0.95, "deterministic", "ambiguous model in scoped availability",
+                )
+                return model_candidate_message(
+                    ", ".join(guessed),
+                    source_model_triples(self.shared_resources.get("ts") or [], guessed, rows_workspace),
+                    {str(e.get("code")): str(e.get("title") or e.get("code"))
+                     for e in _workspace_entries(self.shared_resources.get("ts") or [])},
+                )
+            mentioned_models = guessed
+
+        def _typed_spelling(value: str) -> str:
+            # Case is part of a source identity: use the spelling the user typed.
+            match = re.search(r"(?<![\w-])" + re.escape(str(value)) + r"(?![\w-])", query, re.I)
+            return match.group(0) if match else str(value)
+
+        mentioned_models = list(dict.fromkeys(_typed_spelling(m) for m in mentioned_models))
 
         filters: Dict[str, List[str]] = {
             "region": ([explicit_region] if explicit_region else _scope_values("region", "regions")),
@@ -1443,12 +1501,46 @@ class MultiAgentManager:
         for target in requested:
             filters[target] = []
 
+        # Model filters name source identities. Resolve each through the raw
+        # source names of this scope: exact, or a unique case variant. Distinct
+        # source models sharing a label are never combined; ask instead.
         resolved_models: List[str] = []
+        model_notes: List[str] = []
         for value in filters["model"]:
-            matches = resolve_model_candidates(value, all_models)
-            for match in matches or [value]:
-                if str(match).casefold() not in {item.casefold() for item in resolved_models}:
-                    resolved_models.append(str(match))
+            resolution = resolve_availability_models(value, all_models, scoped=bool(rows_workspace))
+            status, matches = resolution["status"], resolution["models"]
+            if status in {"none", "unverified"}:
+                # Family or presentation-only resemblance is not an identity:
+                # offer the candidates, never select one silently.
+                fuzzy = {
+                    str(match) for match in resolve_model_candidates(value, all_models)
+                    if versions_compatible(str(value), str(match))
+                }
+                if fuzzy or matches:
+                    status, matches = "unverified", sorted(fuzzy | set(matches))
+            if status in {"ambiguous", "unverified"}:
+                sources = source_model_triples(
+                    self.shared_resources.get("ts") or [], matches, rows_workspace,
+                )
+                titles = {
+                    str(entry.get("code")): str(entry.get("title") or entry.get("code"))
+                    for entry in _workspace_entries(self.shared_resources.get("ts") or [])
+                }
+                self._record_route_decision(
+                    "data_query", 0.95, "deterministic", "ambiguous model in scoped availability",
+                )
+                message = model_candidate_message if status == "unverified" else model_source_choice_message
+                return message(str(value), sources, titles)
+            if not matches:
+                matches = [str(value)]  # unknown label: exact comparison gives no data
+            elif matches != [str(value)]:
+                model_notes.append(
+                    f"Model `{value}` was read as source model `{matches[0]}` "
+                    f"({'case variant' if status == 'case_variant' else status}); no other source model was used."
+                )
+            for match in matches:
+                if match not in resolved_models:
+                    resolved_models.append(match)
         filters["model"] = resolved_models
 
         start_year = entities.get("start_year")
@@ -1459,9 +1551,12 @@ class MultiAgentManager:
             end_year = explicit_year_filter.end_year
 
         def _matches(dimension: str, actual: str, expected: str) -> bool:
+            if dimension == "model":
+                # Resolved above to raw source names; case is identity here.
+                return actual == expected
             if actual.casefold() == expected.casefold():
                 return True
-            if workspace and dimension == "region":
+            if rows_workspace and dimension == "region":
                 return regions_equivalent(actual, expected)
             return dimension == "scenario" and scenario_in_family(actual, expected)
 
@@ -1490,7 +1585,8 @@ class MultiAgentManager:
             for candidate in candidates:
                 candidate_rows = [
                     row for row in eligible_rows
-                    if row[target].casefold() == candidate.casefold()
+                    if (row[target] == candidate if target == "model"
+                        else row[target].casefold() == candidate.casefold())
                 ]
                 covers_all = all(
                     all(
@@ -1506,19 +1602,37 @@ class MultiAgentManager:
 
         labels = {"region": "Regions", "scenario": "Scenarios", "model": "Models"}
         lines = [f"### Availability for {resolved}", ""]
-        if workspace:
-            lines.extend([f"Study: `{workspace}`.", ""])
+        if rows_workspace:
+            lines.extend([f"Study: `{rows_workspace}`.", ""])
+        if filters["model"]:
+            lines.extend(["Model: " + ", ".join(f"`{m}`" for m in filters["model"]) + ".", ""])
+        lines.extend(note for note in model_notes)
+        if filters["model"] and not eligible_rows:
+            lines.append(
+                "The requested model has no series for this variable in this scope; "
+                "no other model was used."
+            )
+        if model_notes or (filters["model"] and not eligible_rows):
+            lines.append("")
         for target in requested:
             title = labels[target]
             values = projected.get(target, [])
-            if workspace and target == "model":
-                values = sorted({display_model_label(value) for value in values}, key=str.casefold)
+            if rows_workspace and target == "model":
+                # Several source spellings stay visible as separate entries.
+                shown = [display_model_label(value) for value in values]
+                values = sorted(
+                    {
+                        label if shown.count(label) == 1 else f"{label} (`{value}`)"
+                        for value, label in zip(values, shown)
+                    },
+                    key=str.casefold,
+                )
             sample = values[:20]
             suffix = f" … and {len(values) - len(sample)} more" if len(values) > len(sample) else ""
             lines.append(f"**{title} ({len(values)}):** " + (", ".join(sample) if sample else "none") + suffix)
             lines.append("")
         unit = info.get("unit")
-        if workspace:
+        if rows_workspace:
             units = sorted({row["unit"] for row in eligible_rows if row.get("unit")})
             unit = units[0] if len(units) == 1 else ("multiple" if units else "")
         if unit:
@@ -6942,8 +7056,14 @@ class MultiAgentManager:
                         response, query, self.last_entities, "data_query",
                     )
             if explicit_variable:
+                # A study named in the question bounds the rows ("In workspace
+                # world-headed, ..."); it is never dropped for a global answer.
+                named_study = _matched_workspace(
+                    query, _workspace_entries(self.shared_resources.get("ts") or []),
+                )
                 response = self._scoped_availability_answer(
                     query, plan.availability_targets, availability_carried,
+                    workspace_hint=str((named_study or {}).get("code") or ""),
                 )
                 if response:
                     self.last_entities = _availability_state(explicit_variable)

@@ -427,10 +427,66 @@ def display_label_sources(records: list, label: str) -> list[tuple[str, str, str
     )
 
 
+def source_model_triples(records: list, names, workspace: str = "") -> list[tuple[str, str, str | None]]:
+    """(workspace, source model name, source modelId) for exact raw ``names``."""
+    wanted = {str(name) for name in names or ()}
+    return sorted(
+        triple for triple in _source_triples(records)
+        if triple[1] in wanted and (not workspace or triple[0] == workspace)
+    )
+
+
+def resolve_availability_models(label: str, models, *, scoped: bool) -> dict:
+    """Resolve one requested model label against the raw source names of a scope.
+
+    Returns ``{"status": "exact" | "case_variant" | "ambiguous" | "unverified" | "none",
+    "models": [...]}``. Only an exact raw name or a unique case variant resolves.
+    A presentation label shared by several source names ("GCAM" for net-zero
+    ``GCAM`` and world-headed ``gcam``) is ambiguous unless ``scoped`` to one
+    workspace that contains only one of them. A presentation-only match (a
+    label shown for a differently spelled source name) is never used as a
+    mapping: it is reported as ``unverified`` so the caller asks.
+    """
+    label = str(label or "").strip()
+    names = sorted({str(m) for m in models or () if str(m or "").strip()})
+    folded = label.casefold()
+    case = [m for m in names if m.casefold() == folded]
+    shown = [m for m in names if display_model_label(m).casefold() == folded and m not in case]
+    if label in names:
+        # An exact raw name is ambiguous only when the same label is also the
+        # presentation of other source models in this scope.
+        others = [m for m in names if m != label and display_model_label(m) == label]
+        if others and not scoped:
+            return {"status": "ambiguous", "models": sorted([label, *others])}
+        return {"status": "exact", "models": [label]}
+    if len(case) == 1 and not shown:
+        return {"status": "case_variant", "models": case}
+    if len(case) + len(shown) > 1:
+        return {"status": "ambiguous", "models": sorted(case + shown)}
+    if shown:
+        return {"status": "unverified", "models": shown}
+    return {"status": "none", "models": []}
+
+
 def ambiguous_display_label(records: list, label: str) -> list[tuple[str, str, str | None]]:
     """The sources of ``label`` when it covers more than one source model, else []."""
     sources = display_label_sources(records, label)
     return sources if len({(name, model_id) for _, name, model_id in sources}) > 1 else []
+
+
+def model_candidate_message(label: str, sources: list, titles: dict | None = None) -> str:
+    """Clarification for a model name that is not an exact source model name."""
+    titles = titles or {}
+    listed = "; ".join(
+        f"`{name}` (source modelId {model_id or 'unknown'}) in {titles.get(workspace, workspace)}"
+        for workspace, name, model_id in sources[:8]
+    )
+    more = f"; and {len(sources) - 8} more" if len(sources) > 8 else ""
+    return (
+        f"`{label}` is not an exact source model name in this scope. Source models with a similar "
+        f"name: {listed}{more}. A similar name or another version is not treated as the same model. "
+        "Please name the exact source model, or a study, before I return results."
+    )
 
 
 def model_source_choice_message(label: str, sources: list, titles: dict | None = None) -> str:
