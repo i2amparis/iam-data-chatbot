@@ -104,14 +104,15 @@ class ReproducesLoadedLabelsTests(unittest.TestCase):
         self.assertEqual([model_aliases.display_model_label(m) for m in ('gcam', 'gemini_e3', 'ices', 'e3me')],
                          ['GCAM', 'GEMINI-E3', 'ICES-XPS', 'E3ME'])
 
-    def test_normalization_rewrites_model_labels_across_model_ids(self):
+    def test_normalization_never_merges_model_labels_across_model_ids(self):
         rows, _ = loaded()
         by_id = {r['resultId']: r['modelName'] for r in rows}
-        # The production failure: the runtime label of the net-zero GCAM (96558)
-        # becomes the world-headed 'gcam' (42088); 'e3me' becomes decipher's 'E3ME'.
-        self.assertEqual(by_id['900001'], 'gcam')
-        self.assertEqual(by_id['400943'], 'E3ME')
-        self.assertEqual(by_id['900006'], 'Gemini-E3')
+        # Sprint 1A production failure: the net-zero GCAM (96558) was relabelled
+        # as world-headed 'gcam' (42088), 'e3me' as decipher's 'E3ME' (67280).
+        self.assertEqual(by_id['900001'], 'GCAM')
+        self.assertEqual(by_id['400943'], 'e3me')
+        self.assertEqual(by_id['900006'], 'GEMINI-E3')
+        self.assertEqual(by_id['900007'], 'Gemini-E3')
 
     def test_old_exact_binding_fails_on_presentation_labels(self):
         rows, _ = loaded()
@@ -275,11 +276,18 @@ class IdentitySafetyTests(unittest.TestCase):
         self.assertEqual(binding.identity['resolution']['unit'], 'runtime_presentation_label')
         self.assertIn('2 EJ/Yr', calculation_message(request, binding, calculate_scientific(request, binding)))
 
-    def test_two_source_units_with_one_presentation_label_are_ambiguous(self):
+    def test_two_source_units_of_one_series_stay_distinct(self):
+        # Merging 'EJ/Yr' into 'EJ/yr' would make two series of one identity
+        # indistinguishable, so normalization keeps both spellings.
         rows = [self.base(unit='EJ/Yr'), self.base(unit='EJ/yr', resultId='11'), self.base(unit='EJ/yr', resultId='12', scenario='T')]
         index = self.index(rows)
-        normalize_record_labels(rows)
-        self.assertEqual(bind_scientific_resolved(ask('ws', 'M', 'S', 'V', 'R', 'EJ/yr', QUESTIONS['value']), index).status, 'ambiguous')
+        skipped = []
+        normalize_record_labels(rows, skipped)
+        self.assertEqual(skipped, [{'field': 'unit', 'kept_separate': ['EJ/yr', 'EJ/Yr']}])
+        self.assertEqual(rows[0]['unit'], 'EJ/Yr')
+        for unit, result_id in (('EJ/yr', '11'), ('EJ/Yr', '10')):
+            binding = bind_scientific_resolved(ask('ws', 'M', 'S', 'V', 'R', unit, QUESTIONS['value']), index)
+            self.assertEqual((binding.status, binding.identity['resultId'], binding.identity['unit']), ('bound', result_id, unit))
 
     def test_duplicate_series_rejected(self):
         index = self.index([self.base(), self.base(resultId='11')])

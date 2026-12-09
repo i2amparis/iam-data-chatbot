@@ -53,9 +53,10 @@ UNIT_TEST_MODULES = [
     "test_phase0_sprint4.py",
     "test_phase2_discovery.py",
     "test_canonical_identity.py",
+    "test_identity_integrity.py",
 ]
 
-REAL_DATA_TEST_MODULES = ["test_golden_real_data.py"]
+REAL_DATA_TEST_MODULES = ["test_golden_real_data.py", "test_identity_real_data.py"]
 
 
 @dataclass

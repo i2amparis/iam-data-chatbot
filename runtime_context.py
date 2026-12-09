@@ -105,12 +105,17 @@ def build_runtime_context(
     )
     # Normalization below rewrites labels in place (and merges model labels
     # across source modelIds); keep the labels as received for exact binding.
-    source_identity = SourceIdentityIndex.capture(ts)
+    source_identity = SourceIdentityIndex.capture(ts, catalogue=models)
     # Before anything indexes the records: merge whitespace/case variants of
     # labels so each variable, region, model and unit has one spelling.
-    label_changes = normalize_record_labels(ts)
+    kept_separate: list = []
+    label_changes = normalize_record_labels(ts, kept_separate)
     if label_changes:
         logging.getLogger(__name__).info("Normalized record labels: %s", label_changes)
+    if kept_separate:
+        logging.getLogger(__name__).info(
+            "Label variants kept separate (merging would join distinct series): %s", kept_separate,
+        )
     metadata = build_metadata_with_cache(ts, models, cache_file=metadata_cache_file)
     link_catalog = load_link_catalog(link_catalog_path)
     return RuntimeContext(

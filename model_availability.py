@@ -283,7 +283,7 @@ def route_availability(manager, query, history, *, model_allowed):
     target = followup_target(query)
     if explicit is None and target is None:
         return None
-    resolution = None
+    resolution = index = None
     scope = explicit or prior_scope(getattr(manager, 'last_route_decision', {}), history, manager.current_turn, target)
     if scope is None:
         result = Projection('unresolved_scope')
@@ -336,5 +336,7 @@ def route_availability(manager, query, history, *, model_allowed):
         'answer_sha256': _digest(answer), 'source_completeness_verified': False,
         'snapshot_equivalence_verified': False,
         'model_resolution': resolution.as_dict() if resolution is not None else None,
+        'source_model': (index.model_identity(scope.workspace, resolution.model_name).as_dict()
+                         if resolution is not None and resolution.status == 'resolved' else None),
     }
     return answer

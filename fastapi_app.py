@@ -2166,7 +2166,11 @@ def status_check(_auth: None = Depends(require_api_key)):
         "link_catalog_count": len(_cached_resources.get('link_catalog', [])) if _cached_resources else 0,
         "metadata": metadata_summary,
     }
-    
+    source_identity = _cached_resources.get('source_identity') if _cached_resources else None
+    if source_identity is not None:
+        # Counted by source model (name + modelId), not by display label.
+        cache_status["source_identity"] = source_identity.summary()
+
     return {
         "initialization": {
             "status": _initialization_status,

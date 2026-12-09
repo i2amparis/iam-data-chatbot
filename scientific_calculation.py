@@ -131,7 +131,10 @@ def scientific_metadata(request: ScientificRequest | None, binding: Binding, res
         limitations.append('Source labels were read after runtime label normalization, not as originally received.')
     if identity and identity['resolution'].get('modelName') != 'exact_source_label':
         limitations.append('The requested model label differs from the source label; it was resolved by '
-                           f"{identity['resolution']['modelName']} only. The catalogue entry of the source modelId was not checked.")
+                           f"{identity['resolution']['modelName']} only.")
+    source_model = (identity or {}).get('source_model') or {}
+    if source_model and source_model.get('verification_status') != 'catalogue_model_id_match':
+        limitations.append(f"Source model is not linked to a model catalogue entry ({source_model.get('mapping_evidence')}).")
     if not ok:
         limitations.append('No calculation was performed; no wider scope was tried.')
     scope = dict(request.scope) if request else {}

@@ -124,6 +124,7 @@ def bind_scientific_resolved(request: ScientificRequest, index: SourceIdentityIn
         'scenario': source.scenario, 'variable': source.variable, 'region': source.region,
         'unit': source.unit,
         'resolution': {'workspace_code': 'exact_source_label', 'modelName': model.method, **series.methods},
+        'source_model': index.model_identity(source.workspace_code, source.model_name).as_dict(),
         'runtime_scope': runtime_scope,
         'raw_labels_captured_before_normalization': index.captured_before_normalization,
     }

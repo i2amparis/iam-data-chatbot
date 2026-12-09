@@ -94,6 +94,29 @@ class SourceSeries:
         return self.record.get("modelName" if name == "model_name" else name)
 
 
+@dataclass(frozen=True)
+class SourceModelIdentity:
+    """One source model as it appears in one workspace.
+
+    ``source_*`` are the dataset's own values. ``display_model_name`` is the
+    presentation label (several source models can share one). A catalogue
+    entry is linked only when the catalogue lists the same modelId; that is
+    the only independent evidence used, so different IDs are never assumed
+    equivalent (or incompatible) without it.
+    """
+    workspace_code: str
+    source_model_id: str | None
+    source_model_name: str
+    display_model_name: str
+    catalogue_model_id: str | None
+    catalogue_model_name: str | None
+    mapping_evidence: str
+    verification_status: str  # catalogue_model_id_match | not_in_catalogue | no_source_model_id
+
+    def as_dict(self) -> dict:
+        return dict(self.__dict__)
+
+
 class SourceIdentityIndex:
     """Raw identities by workspace and source model label."""
 
@@ -103,10 +126,53 @@ class SourceIdentityIndex:
         self.model_ids: dict[tuple[str, str], set[str]] = {}
         self.models: dict[str, set[str]] = {}
         self.record_count = 0
+        self.catalogue: dict[str, str] = {}  # catalogue modelId -> catalogue modelName
+
+    def model_identity(self, workspace: str, name: str) -> SourceModelIdentity:
+        ids = sorted(self.model_ids.get((workspace, name), ()))
+        model_id = ids[0] if len(ids) == 1 else None
+        if model_id is None:
+            catalogue_id = catalogue_name = None
+            evidence, status = 'source records carry no single modelId', 'no_source_model_id'
+        elif model_id in self.catalogue:
+            catalogue_id, catalogue_name = model_id, self.catalogue[model_id]
+            evidence, status = f'model catalogue lists modelId {model_id}', 'catalogue_model_id_match'
+        else:
+            catalogue_id = catalogue_name = None
+            evidence, status = f'modelId {model_id} is not in the model catalogue', 'not_in_catalogue'
+        return SourceModelIdentity(workspace, model_id, name, display_model_label(name),
+                                   catalogue_id, catalogue_name, evidence, status)
+
+    def model_identities(self) -> list[SourceModelIdentity]:
+        return [self.model_identity(ws, name) for ws, names in sorted(self.models.items()) for name in sorted(names)]
+
+    def summary(self) -> dict:
+        """Counts by source identity, not by presentation label."""
+        identities = self.model_identities()
+        by_display: dict[str, set] = {}
+        for identity in identities:
+            by_display.setdefault(identity.display_model_name, set()).add(
+                (identity.source_model_name, identity.source_model_id))
+        return {
+            'records': self.record_count,
+            'source_models': len({(i.source_model_name, i.source_model_id) for i in identities}),
+            'source_model_workspace_pairs': len(identities),
+            'display_model_names': len(by_display),
+            'display_names_with_several_source_models': {
+                label: sorted(f'{name} ({model_id})' for name, model_id in sources)
+                for label, sources in sorted(by_display.items()) if len(sources) > 1
+            },
+            'catalogue_linked_source_models': len({i.source_model_id for i in identities if i.catalogue_model_id}),
+            'raw_labels_captured_before_normalization': self.captured_before_normalization,
+        }
 
     @classmethod
-    def capture(cls, records: Iterable[dict], *, captured_before_normalization: bool = True) -> "SourceIdentityIndex":
+    def capture(cls, records: Iterable[dict], *, captured_before_normalization: bool = True,
+                catalogue: Iterable[dict] | None = None) -> "SourceIdentityIndex":
         index = cls(captured_before_normalization=captured_before_normalization)
+        for entry in catalogue or []:
+            if isinstance(entry, dict) and _id(entry.get('modelId')) and isinstance(entry.get('modelName'), str):
+                index.catalogue[_id(entry['modelId'])] = ' '.join(entry['modelName'].split())
         for record in records or []:
             if not isinstance(record, dict):
                 continue
@@ -333,3 +399,50 @@ def cache_identity(resources: Any) -> dict:
         # The digest describes the loaded snapshot only if the file is unchanged.
         identity["file_unchanged_since_load"] = modified == identity["results_timestamp"]
     return identity
+
+
+def _source_triples(records: list) -> frozenset:
+    def build(items: list) -> frozenset:
+        return frozenset(
+            (str(r.get("workspace_code") or ""), r["modelName"].strip(), _id(r.get("modelId")))
+            for r in items
+            if isinstance(r, dict) and isinstance(r.get("modelName"), str) and r["modelName"].strip()
+        )
+    from record_cache import cached_on_records
+    return cached_on_records(records, "source_model_triples", build)
+
+
+def display_label_sources(records: list, label: str) -> list[tuple[str, str, str | None]]:
+    """(workspace, source model name, source modelId) shown under ``label``.
+
+    A label names a source model when it is that model's exact name or the
+    presentation label the runtime shows for it ("GCAM" for raw "gcam").
+    """
+    wanted = str(label or "").strip().casefold()
+    if not wanted:
+        return []
+    return sorted(
+        triple for triple in _source_triples(records)
+        if triple[1].casefold() == wanted or display_model_label(triple[1]).casefold() == wanted
+    )
+
+
+def ambiguous_display_label(records: list, label: str) -> list[tuple[str, str, str | None]]:
+    """The sources of ``label`` when it covers more than one source model, else []."""
+    sources = display_label_sources(records, label)
+    return sources if len({(name, model_id) for _, name, model_id in sources}) > 1 else []
+
+
+def model_source_choice_message(label: str, sources: list, titles: dict | None = None) -> str:
+    """Clarification for a model name that covers several source models."""
+    titles = titles or {}
+    listed = "; ".join(
+        f"`{name}` (source modelId {model_id or 'unknown'}) in {titles.get(workspace, workspace)}"
+        for workspace, name, model_id in sources[:8]
+    )
+    more = f"; and {len(sources) - 8} more" if len(sources) > 8 else ""
+    return (
+        f"The model name `{label}` refers to more than one source model in the loaded data: {listed}{more}. "
+        "They are separate source records and are not combined. Please choose a study, "
+        "or name the exact source model, before I return numeric results."
+    )
