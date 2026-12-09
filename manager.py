@@ -65,6 +65,7 @@ from scientific_intent import scientific_intent
 from scientific_binding import Binding, scientific_request, bind_scientific_resolved, binding_message
 from scientific_calculation import calculate_scientific, calculation_message, scientific_metadata
 from natural_scientific import NaturalScientific, natural_scientific
+from answer_fulfilment import safe_assess
 from turn_intent import EXPLAIN, RETRIEVE, TurnCatalogue, TurnIntent, current_turn_intent, safe_interpret, turn_intent_scope
 from canonical_identity import (
     cache_identity,
@@ -8874,9 +8875,32 @@ class MultiAgentManager:
             # A scenario code typed verbatim ("scenario Baseline") is matched
             # exactly for the whole turn; family wording keeps the family.
             with exact_scenario_scope(str(query or ""), scenarios, user_turn=True), turn_intent_scope(intent):
-                return self._route_query_turn(routed_query, history)
+                answer = self._route_query_turn(routed_query, history)
         finally:
             TURN_ANALYSIS_INTENT.reset(token)
+        self._assess_fulfilment(intent, answer)
+        return answer
+
+    def _assess_fulfilment(self, intent: Optional[TurnIntent], answer: Any) -> None:
+        """Diagnostic only: compare the requested operation with the delivered
+        response (see answer_fulfilment). Never reroutes or rewrites the answer;
+        logs types and mismatch codes, never user text or values."""
+        self.last_fulfilment = None
+        if not isinstance(answer, str):
+            return
+        try:
+            clarification = self.pending_clarification_payload()
+        except Exception:
+            clarification = {}
+        try:
+            entities = self.response_entities()
+        except Exception:
+            entities = {}
+        result = safe_assess(intent, answer, dict(getattr(self, "last_route_decision", {}) or {}),
+                             entities, clarification)
+        self.last_fulfilment = result
+        if result is not None and result.status in ("mismatch", "clarification_unverified"):
+            self.logger.info("Answer fulfilment: %s", result.log_fields())
 
     _PLURAL_DIMENSION = {"region": "regions", "model": "models", "scenario": "scenarios", "variable": "variables"}
 
