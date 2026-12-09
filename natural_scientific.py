@@ -55,9 +55,10 @@ def _overlaps(span, taken) -> bool:
     return any(span[0] < end and start < span[1] for start, end in taken)
 
 
-def _workspaces(text: str, index: SourceIdentityIndex) -> list[tuple[str, tuple[int, int]]]:
+def _workspaces(text: str, index) -> list[tuple[str, tuple[int, int]]]:
     found = []
-    for code in sorted(index.models, key=len, reverse=True):
+    codes = index.models if isinstance(index, SourceIdentityIndex) else index
+    for code in sorted(codes, key=len, reverse=True):
         c = re.escape(code)
         patterns = (
             rf"\b(?:workspace|study)(?:_code)?\s*[:=]?\s*[\"'`]?({c})[\"'`]?(?![\w-])",
@@ -120,6 +121,24 @@ def _units(text: str, units, taken) -> list[tuple[str, tuple[int, int]]]:
             if not _overlaps(span, taken) and not _overlaps(span, [s for _, s in found]):
                 found.append((unit, span))
     return found
+
+
+# Public readers of typed scope, shared with turn_intent (one scope reader).
+def typed_workspaces(text: str, codes) -> list[tuple[str, tuple[int, int]]]:
+    """Study codes typed next to "study"/"workspace"."""
+    return _workspaces(text, codes)
+
+
+def typed_models(text: str, names, taken=()) -> list[tuple[str, tuple[int, int]]]:
+    return _named_models(text, names, list(taken))
+
+
+def typed_codes(text: str, values, taken=(), *, label: str) -> list[tuple[str, tuple[int, int]]]:
+    return _codes(text, values, list(taken), label=label)
+
+
+def typed_units(text: str, units, taken=()) -> list[tuple[str, tuple[int, int]]]:
+    return _units(text, units, list(taken))
 
 
 def _scope_signal(operation: NaturalOperation, workspaces, models, variables) -> bool:

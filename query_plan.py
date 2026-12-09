@@ -47,6 +47,12 @@ _NUMERIC_REQUEST = re.compile(
 )
 
 
+def numeric_request(text: str) -> bool:
+    """Numbers asked for in explicit years ("What is the reported X in 2040?")."""
+    q = str(text or "")
+    return bool(_NUMERIC_REQUEST.search(q.casefold()) and extract_year_filter(q).explicit)
+
+
 def _contains_word(text: str, words: Iterable[str]) -> bool:
     return any(re.search(r"\b" + re.escape(word) + r"\b", text) for word in words)
 
@@ -189,11 +195,7 @@ def build_query_plan(
     targets = projected_dimensions or mentioned_dimensions
     # "Which/what" counts as availability only when it projects a dimension
     # ("which scenarios ..."); numbers asked for explicit years are values.
-    asks_numbers = bool(
-        _NUMERIC_REQUEST.search(lower)
-        and extract_year_filter(q).explicit
-        and not projected_dimensions
-    )
+    asks_numbers = numeric_request(q) and not projected_dimensions
     availability_language = (
         (availability_words or bool(projected_dimensions) or explicit_discovery)
         and not asks_numbers
@@ -379,7 +381,8 @@ def build_query_plan(
         year_filter=year_filter,
         scope_patch=scope_patch,
         preserve_scope=followup_markers,
-        diagnostics={"comparison_language": comparison_language, "availability_language": availability_language},
+        diagnostics={"comparison_language": comparison_language, "availability_language": availability_language,
+                     "projected_dimensions": projected_dimensions, "explicit_discovery": explicit_discovery},
     )
 
 

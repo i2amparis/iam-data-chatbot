@@ -1,0 +1,553 @@
+"""One typed interpretation of a user turn.
+
+Built once per user turn (``MultiAgentManager.route_query``) from the parsers
+that already exist: ``scientific_intent`` (operations), ``query_plan``
+(availability projection, follow-up markers, years), ``canonical_aliases``
+(variables, scenario exactness), ``natural_scientific`` (typed study, model,
+code and unit labels) and ``utils_query`` (region names).
+
+The intent states what the user asked for: the operation, the scope typed in
+this turn (or carried from the conversation), explicit exclusions, grouping
+and "no values" constraints, and whether the turn continues or resets the
+conversation. Routing consults it only where it is authoritative (see
+``manager``); every other turn keeps the existing gates. It is internal: it is
+never serialized into the /query or Discovery responses, and its log summary
+carries no user text.
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+import re
+from typing import Any, Iterable, Mapping
+
+from canonical_aliases import (
+    canonical_scenario_from_query,
+    exact_catalogue_variables_in_query,
+    exact_scenario_request,
+    preferred_variable_from_query,
+    regions_equivalent,
+)
+from natural_scientific import typed_codes, typed_models, typed_units, typed_workspaces
+from query_plan import build_query_plan, numeric_request
+from record_cache import distinct_values
+from scientific_intent import natural_operation, scientific_intent
+from year_filters import extract_year_filter
+
+EXPLAIN = "explain"
+EXISTENCE = "existence"
+ENUMERATE = "enumerate"
+RETRIEVE = "retrieve"
+CALCULATE = "calculate"
+COMPARE = "compare"
+UNKNOWN = "unknown"
+OPERATIONS = (EXPLAIN, EXISTENCE, ENUMERATE, RETRIEVE, CALCULATE, COMPARE, UNKNOWN)
+
+DIMENSIONS = ("workspace_code", "model", "variable", "scenario", "region", "unit")
+
+
+@dataclass(frozen=True)
+class ScopeValue:
+    value: str
+    source: str  # "typed" (this turn) | "inherited" (conversation state)
+    exact: bool = True  # False: an alias or a scenario family
+
+
+@dataclass(frozen=True)
+class TurnCatalogue:
+    """Labels of the loaded records plus the region definitions."""
+    variables: frozenset = frozenset()
+    scenarios: frozenset = frozenset()
+    models: frozenset = frozenset()
+    workspaces: frozenset = frozenset()
+    regions: frozenset = frozenset()
+    units: frozenset = frozenset()
+    region_dict: Mapping = field(default_factory=dict)
+
+    @classmethod
+    def from_resources(cls, resources: Mapping | None, extractor: Any = None) -> "TurnCatalogue":
+        records = (resources or {}).get("ts")
+        records = records if isinstance(records, list) else []
+        regions = set(distinct_values(records, "region")) if records else set()
+        regions |= {str(r) for r in (getattr(extractor, "available_regions", None) or []) if r}
+        return cls(
+            variables=distinct_values(records, "variable") if records else frozenset(),
+            scenarios=distinct_values(records, "scenario") if records else frozenset(),
+            models=distinct_values(records, "modelName") if records else frozenset(),
+            workspaces=distinct_values(records, "workspace_code") if records else frozenset(),
+            regions=frozenset(regions),
+            units=distinct_values(records, "unit") if records else frozenset(),
+            region_dict=getattr(extractor, "region_dict", None) or {},
+        )
+
+
+@dataclass(frozen=True)
+class TurnIntent:
+    operation: str
+    text: str  # the user's words
+    routed_text: str  # the words handed to the existing parsers
+    enumerate: str | None = None  # dimension listed by ENUMERATE
+    calculation: str | None = None  # NaturalOperation / ScientificIntent operation
+    scope: Mapping[str, ScopeValue] = field(default_factory=dict)
+    years: tuple[int, ...] = ()
+    excluded: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    grouping: tuple[str, ...] = ()
+    no_values: bool = False
+    concept: str | None = None  # subject of an explanation
+    carry: str = "none"  # continue | reset | none
+    unresolved: tuple[str, ...] = ()
+    ambiguities: tuple[str, ...] = ()
+    evidence: tuple[str, ...] = ()
+
+    def typed(self, dimension: str) -> ScopeValue | None:
+        value = self.scope.get(dimension)
+        return value if value is not None and value.source == "typed" else None
+
+    def is_excluded(self, dimension: str, value: object) -> bool:
+        for excluded in self.excluded.get(dimension, ()):
+            if dimension == "region":
+                if regions_equivalent(excluded, value):
+                    return True
+            elif str(excluded).casefold() == str(value or "").strip().casefold():
+                return True
+        return False
+
+    def summary(self) -> dict:
+        """Types and rule ids only: safe to log (no user text, no values)."""
+        return {
+            "operation": self.operation,
+            "enumerate": self.enumerate,
+            "calculation": self.calculation,
+            "typed": sorted(k for k, v in self.scope.items() if v.source == "typed"),
+            "inherited": sorted(k for k, v in self.scope.items() if v.source == "inherited"),
+            "excluded": sorted(self.excluded),
+            "grouping": list(self.grouping),
+            "no_values": self.no_values,
+            "carry": self.carry,
+            "unresolved": list(self.unresolved),
+            "ambiguities": list(self.ambiguities),
+            "evidence": list(self.evidence),
+        }
+
+
+# --- turn-level context -----------------------------------------------------
+
+_CURRENT: ContextVar[TurnIntent | None] = ContextVar("turn_intent", default=None)
+
+
+def current_turn_intent() -> TurnIntent | None:
+    """The authoritative intent of the user turn being routed, if any."""
+    return _CURRENT.get()
+
+
+@contextmanager
+def turn_intent_scope(intent: TurnIntent | None):
+    token = _CURRENT.set(intent)
+    try:
+        yield intent
+    finally:
+        _CURRENT.reset(token)
+
+
+# --- clauses ------------------------------------------------------------------
+
+_SEP = r"\s*[:.,;\-–—]?\s*"
+_RESET = (
+    re.compile(r"^\s*(?:ok(?:ay)?[,.!]?\s+)?(?:now\s+|next\s+)?(?:(?:here\s+is|here's|i\s+have)\s+)?"
+               r"(?:a|an|another)\s+(?:separate|new|different|unrelated)\s+(?:question|topic|request)\b" + _SEP,
+               re.IGNORECASE),
+    re.compile(r"^\s*(?:now\s+)?(?:separate|new|different|unrelated)\s+(?:question|topic)\b" + _SEP, re.IGNORECASE),
+    re.compile(r"\b(?:forget|disregard|ignore)\s+(?:about\s+)?(?:the|my|our)\s+(?:previous|earlier|last|prior)\s+"
+               r"(?:question|questions|context|topic|results?|answer)\b" + _SEP, re.IGNORECASE),
+    re.compile(r"^\s*(?:let'?s\s+)?start\s+(?:over|again|afresh)\b" + _SEP, re.IGNORECASE),
+)
+
+_GROUPING_CLAUSE = re.compile(
+    r"(?:[,;]?\s*\b(?:and|but)\s+)?\b(?:please\s+)?keep(?:ing)?\s+(?:the\s+|each\s+|all\s+)?"
+    r"(models?|scenarios?|regions?|studies|study)\s+(?:separate(?:d|ly)?|apart|distinct)\b" + r"\s*[.;,]?",
+    re.IGNORECASE,
+)
+_GROUPING_OTHER = re.compile(
+    r"\b(?:separately\s+(?:for|by)\s+(?:each\s+)?|for\s+each\s+|per\s+|model\s+by\s+)"
+    r"(model|scenario|region|study)\b",
+    re.IGNORECASE,
+)
+
+_EXCLUSION = (
+    re.compile(
+        r"\b(?:leave|set|put)\s+(?P<x>[^.,;:?!]{1,60}?)\s+(?:aside|to\s+one\s+side)\b"
+        r"(?:\s*(?:,|and|then)\s*)?", re.IGNORECASE),
+    re.compile(
+        r"\b(?:ignore|exclude|excluding|except(?:\s+for)?|other\s+than|apart\s+from|not\s+including|disregard)\s+"
+        r"(?P<x>[^.,;:?!]{1,60}?)(?=\s+(?:and|but|then|so|while|to)\b|\s*[.,;:?!]|$)"
+        r"(?:\s*(?:,|and|but|then)\s*)?", re.IGNORECASE),
+)
+_EXCLUSION_NOISE = re.compile(
+    r"^(?:the|any|all|my|our)\s+|\s+(?:data|results?|numbers?|values?|series|topic|question|figures?|scenario|"
+    r"model|region|study)$", re.IGNORECASE)
+_PRONOUN = re.compile(r"^(?:it|that|this|those|these|them|everything\s+else|the\s+previous\s+\w+|"
+                      r"previous\s+\w+|earlier\s+\w+)$", re.IGNORECASE)
+
+# Explanation wording. Position in the sentence and named years, models or
+# regions do not matter: these phrases say what kind of answer is wanted.
+_NO_VALUES = re.compile(
+    r"\bnot\s+(?:a|an|any)\s+(?:numerical\s+|numeric\s+|specific\s+|single\s+)?(?:values?|numbers?|figures?)\b"
+    r"|\bnot\s+(?:the\s+)?(?:numerical|numeric)\s+(?:values?|data|numbers?|figures?)\b"
+    r"|\bnot\s+(?:values|numbers|figures)\b"
+    r"|\brather\s+than\s+(?:retriev\w*|return\w*|show\w*|giv\w*|list\w*|report\w*)\s+(?:the\s+|any\s+)?"
+    r"(?:data|values?|numbers?|figures?|results?)\b"
+    r"|\bwithout\s+(?:retriev\w+|show\w+|giv\w+|return\w+|list\w+)\s+(?:the\s+|any\s+)?(?:data|values?|numbers?|figures?)\b"
+    r"|\b(?:don'?t|do\s+not|no\s+need\s+to)\s+(?:retrieve|show|give|return|list|fetch)\s+(?:me\s+)?(?:the\s+|any\s+)?"
+    r"(?:data|values?|numbers?|figures?)\b",
+    re.IGNORECASE,
+)
+_CONCEPT = re.compile(
+    r"\bexplain\s+(?:the\s+|this\s+|that\s+)?(?:concept|meaning|idea|definition|notion|interpretation)\b"
+    r"|\bconceptual(?:ly)?\b|\b(?:in|as\s+a)\s+concept\b"
+    r"|\bexplain\s+what\s+.{1,120}?\s+(?:means?|represents?|stands?\s+for|signif(?:y|ies)|indicates?)\b"
+    r"|\bwhat\s+is\s+(?:meant\s+by|the\s+meaning\s+of)\b",
+    re.IGNORECASE,
+)
+_DEFINITIONAL = re.compile(
+    r"\bwhat\s+(?:does|do|did)\s+(?:an?\s+|the\s+)?(?P<subject>[^?.!]{1,120}?)\s+"
+    r"(?:mean|represent|stand\s+for|signify|indicate|measure|refer\s+to)\b",
+    re.IGNORECASE,
+)
+_NUMBERS_WANTED = re.compile(
+    r"\b(?:show|give|list|plot|chart|retrieve|fetch|values?|numbers?|figures?|how\s+much|how\s+many)\b"
+    r"|\bwhat\s+(?:is|are|was|were)\s+the\b",
+    re.IGNORECASE,
+)
+_EXISTENCE = re.compile(
+    r"^\s*(?!(?:can|could|would|will)\s+you\b)(?:does|do|did|is|are|was|were|has|have|had|can|could)\b[^?.!]*?"
+    r"\b(?:report|reports|reported|reporting|include|includes|included|provide|provides|provided|"
+    r"contain|contains|cover|covers|covered|available|availability|data|results|exist|exists)\b",
+    re.IGNORECASE,
+)
+# A request verb for the values of a named variable ("For World, report X in 2025").
+_RETRIEVE_VERB = re.compile(
+    r"\b(?:report|show|give|display|get|retrieve|fetch|find|provide|tell\s+me)\b", re.IGNORECASE)
+_EXACT_CALLED = re.compile(
+    r"\b(?:only\s+)?(?:the\s+)?(?:exact\s+)?scenario\s+(?:called|named|labelled|labeled|code)\s+[\"'`]?"
+    r"(?P<code>[A-Za-z0-9][\w\-+.]*)", re.IGNORECASE)
+_SENTENCES = re.compile(r"(?<=[.?!])\s+")
+
+
+def _strip_spans(text: str, spans: list[tuple[int, int]]) -> str:
+    out, last = [], 0
+    for start, end in sorted(spans):
+        if start < last:
+            continue
+        out.append(text[last:start])
+        last = end
+    out.append(text[last:])
+    cleaned = re.sub(r"\s{2,}", " ", " ".join(part.strip() for part in out if part.strip()))
+    cleaned = re.sub(r"\s+([,.;:?!])", r"\1", cleaned)
+    cleaned = re.sub(r"^[\s,.;:\-–—]+", "", cleaned)
+    if cleaned:
+        cleaned = cleaned[0].upper() + cleaned[1:]
+    return cleaned.strip()
+
+
+def _resolve_entity(phrase: str, catalogue: TurnCatalogue) -> tuple[str, str] | None:
+    """(dimension, label) of an excluded phrase, from the loaded catalogue only."""
+    from utils_query import extract_region_from_query
+
+    value = phrase.strip(" \"'`")
+    for _ in range(3):
+        value = _EXCLUSION_NOISE.sub("", value).strip()
+    if not value:
+        return None
+    low = value.casefold()
+    for code in catalogue.workspaces:
+        if code.casefold() == low:
+            return ("workspace_code", code)
+    for name in catalogue.models:
+        if name.casefold() == low:
+            return ("model", name)
+    for code in catalogue.scenarios:
+        if code == value:
+            return ("scenario", code)
+    for variable in catalogue.variables:
+        if variable.casefold() == low:
+            return ("variable", variable)
+    region = ""
+    try:
+        region = extract_region_from_query(value, catalogue.region_dict, list(catalogue.regions))
+    except Exception:  # region definitions unavailable in a light test context
+        region = ""
+    if region:
+        return ("region", region)
+    for code in catalogue.regions:
+        if code.casefold() == low:
+            return ("region", code)
+    return None
+
+
+def _definitional_subject(text: str) -> str | None:
+    match = _DEFINITIONAL.search(text)
+    return match.group("subject").strip() if match else None
+
+
+# --- the interpretation -------------------------------------------------------
+
+def interpret_turn(
+    text: str,
+    catalogue: TurnCatalogue,
+    *,
+    previous: Mapping | None = None,
+) -> TurnIntent:
+    """The typed interpretation of one user turn. Pure: no state is changed."""
+    original = " ".join(str(text or "").split())
+    evidence: list[str] = []
+    remove: list[tuple[int, int]] = []
+
+    # Context reset ("Now a separate question: ...").
+    carry = "none"
+    for pattern in _RESET:
+        match = pattern.search(original)
+        if match:
+            carry = "reset"
+            remove.append(match.span())
+            evidence.append("reset")
+            break
+
+    # Explicit exclusions ("Leave the Japan data aside", "ignore France").
+    excluded: dict[str, list[str]] = {}
+    for pattern in _EXCLUSION:
+        for match in pattern.finditer(original):
+            if any(match.start() < e and s < match.end() for s, e in remove):
+                continue
+            phrase = match.group("x")
+            if _PRONOUN.match(phrase.strip()):
+                carry = "reset"
+                remove.append(match.span())
+                evidence.append("exclusion:previous")
+                continue
+            resolved = _resolve_entity(phrase, catalogue)
+            if resolved is None:
+                continue
+            dimension, label = resolved
+            excluded.setdefault(dimension, [])
+            if label not in excluded[dimension]:
+                excluded[dimension].append(label)
+            remove.append(match.span())
+            evidence.append(f"exclusion:{dimension}")
+
+    # Grouping ("keep the models separate") is an output instruction.
+    grouping: list[str] = []
+    for match in _GROUPING_CLAUSE.finditer(original):
+        dim = match.group(1).casefold().rstrip("s").replace("studie", "study")
+        dim = {"study": "workspace_code"}.get(dim, dim)
+        if dim not in grouping:
+            grouping.append(dim)
+        remove.append(match.span())
+        evidence.append(f"grouping:{dim}")
+    for match in _GROUPING_OTHER.finditer(original):
+        dim = {"study": "workspace_code"}.get(match.group(1).casefold(), match.group(1).casefold())
+        if dim not in grouping:
+            grouping.append(dim)
+            evidence.append(f"grouping:{dim}")
+
+    routed = _strip_spans(original, remove) if remove else original
+
+    # Operation, from the existing operation parsers.
+    operation, calculation, enumerate_dim, concept = UNKNOWN, None, None, None
+    no_values = bool(_NO_VALUES.search(routed))
+    concept_marker = bool(_CONCEPT.search(routed))
+    subject = _definitional_subject(routed)
+    strict = scientific_intent(routed)
+    natural = natural_operation(routed)
+    plan = build_query_plan(routed, available_models=sorted(catalogue.models))
+    projected = tuple(plan.diagnostics.get("projected_dimensions") or ())
+    called = _EXACT_CALLED.search(routed)
+    if called:
+        # "the exact scenario called X" names a filter value, not a list to show.
+        projected = tuple(d for d in projected if d != "scenario")
+    # Numbers asked for anywhere outside the explanation wording make a mixed
+    # request, which keeps its existing route (unless values are refused).
+    residue = _DEFINITIONAL.sub(" ", _CONCEPT.sub(" ", routed))
+    numbers_wanted = bool(_NUMBERS_WANTED.search(residue))
+    if no_values or ((concept_marker or subject) and not numbers_wanted and strict is None):
+        operation = EXPLAIN
+        concept = subject
+        evidence.append("explain:" + ("no_values" if no_values else "concept" if concept_marker else "definitional"))
+    elif strict is not None:
+        operation, calculation = CALCULATE, strict.operation
+        evidence.append("calculate:template")
+    elif natural is not None and natural.operation in ("absolute_change", "percentage_change", "change_unspecified"):
+        operation, calculation = CALCULATE, natural.operation
+        evidence.append("calculate:natural")
+    elif natural is not None and natural.operation in ("comparison", "scenario_percentage_difference"):
+        operation, calculation = COMPARE, natural.operation
+        evidence.append("compare:natural")
+    elif plan.intent == "model_comparison":
+        operation = COMPARE
+        evidence.append("compare:models")
+    elif _EXISTENCE.search(routed) and not numeric_request(routed):
+        operation = EXISTENCE
+        evidence.append("existence")
+    elif numeric_request(routed) or (natural is not None and natural.operation == "value"):
+        operation = RETRIEVE
+        evidence.append("retrieve:numbers")
+    elif plan.intent == "availability" and (projected or plan.diagnostics.get("explicit_discovery")):
+        operation, enumerate_dim = ENUMERATE, (projected or plan.availability_targets or (None,))[0]
+        evidence.append(f"enumerate:{enumerate_dim}")
+    elif called and _RETRIEVE_VERB.search(routed):
+        operation = RETRIEVE
+        evidence.append("retrieve:scenario-called")
+    elif _RETRIEVE_VERB.search(routed) and extract_year_filter(routed).explicit:
+        # Checked below against a variable read from the catalogue.
+        operation = RETRIEVE
+        evidence.append("retrieve:request")
+    elif plan.intent == "availability" and plan.availability_targets and not called:
+        operation, enumerate_dim = ENUMERATE, plan.availability_targets[0]
+        evidence.append(f"enumerate:{enumerate_dim}")
+
+    # Scope typed in this turn (exact labels first; an alias is not exact).
+    scope: dict[str, ScopeValue] = {}
+    taken: list[tuple[int, int]] = []
+    ambiguities: list[str] = []
+
+    workspaces = typed_workspaces(routed, catalogue.workspaces)
+    taken += [span for _, span in workspaces]
+    codes = list(dict.fromkeys(code for code, _ in workspaces))
+    if codes:
+        scope["workspace_code"] = ScopeValue(codes[0], "typed")
+        if len(codes) > 1:
+            ambiguities.append("workspace_code")
+
+    models = typed_models(routed, catalogue.models, taken)
+    taken += [span for _, span in models]
+    names = list(dict.fromkeys(name for name, _ in models))
+    if names:
+        scope["model"] = ScopeValue(names[0], "typed")
+        if len(names) > 1:
+            ambiguities.append("model")
+
+    verbatim = (exact_catalogue_variables_in_query(routed, catalogue.variables, structured_only=True)
+                if catalogue.variables else [])
+    if verbatim:
+        scope["variable"] = ScopeValue(verbatim[0], "typed")
+        taken += [m.span() for m in re.finditer(re.escape(verbatim[0]), routed)]
+    elif catalogue.variables and operation != EXPLAIN:
+        alias = preferred_variable_from_query(routed, catalogue.variables)
+        if alias:
+            scope["variable"] = ScopeValue(alias, "typed", exact=False)
+
+    units = [
+        (unit, span) for unit, span in typed_units(routed, catalogue.units, taken)
+        if re.search(r"[^A-Za-z]", unit) or re.search(r"\bunits?\s*[:=]?\s*$", routed[:span[0]], re.IGNORECASE)
+    ]
+    taken += [span for _, span in units]
+    if units:
+        scope["unit"] = ScopeValue(units[0][0], "typed")
+
+    scenario_codes = typed_codes(routed, catalogue.scenarios, taken, label="scenario")
+    exact_codes = list(dict.fromkeys(
+        code for code, _ in scenario_codes
+        if exact_scenario_request(routed, code, catalogue.scenarios)
+    ))
+    if called and called.group("code") in catalogue.scenarios:
+        exact_codes = [called.group("code")] + [c for c in exact_codes if c != called.group("code")]
+        evidence.append("scenario:called")
+    if exact_codes:
+        scope["scenario"] = ScopeValue(exact_codes[0], "typed")
+        if len(exact_codes) > 1:
+            ambiguities.append("scenario")
+    else:
+        family = canonical_scenario_from_query(routed, catalogue.scenarios) if catalogue.scenarios else None
+        if family:
+            scope["scenario"] = ScopeValue(family, "typed", exact=False)
+    taken += [span for _, span in scenario_codes]
+
+    region_codes = list(dict.fromkeys(code for code, _ in typed_codes(routed, catalogue.regions, taken, label="region")
+                                      if len(code) > 2 or code.isupper()))
+    if region_codes:
+        scope["region"] = ScopeValue(region_codes[0], "typed")
+        if len(region_codes) > 1:
+            ambiguities.append("region")
+    else:
+        from utils_query import extract_region_from_query
+        # Labels already read (a study code such as "world-headed", a model
+        # such as "OSeMOSYS-GR") are not places.
+        masked = list(routed)
+        for start, end in taken:
+            masked[start:end] = " " * (end - start)
+        try:
+            region = extract_region_from_query("".join(masked), catalogue.region_dict, list(catalogue.regions))
+        except Exception:
+            region = ""
+        if region:
+            scope["region"] = ScopeValue(region, "typed", exact=False)
+
+    # An excluded label is never the selected one.
+    for dimension, labels in excluded.items():
+        chosen = scope.get(dimension)
+        if chosen is not None and any(
+            (regions_equivalent(label, chosen.value) if dimension == "region"
+             else label.casefold() == chosen.value.casefold())
+            for label in labels
+        ):
+            scope.pop(dimension)
+            evidence.append(f"exclusion-drops:{dimension}")
+
+    years = tuple(sorted({y for y in (extract_year_filter(routed).start_year, extract_year_filter(routed).end_year)
+                          if isinstance(y, int)}))
+    if natural is not None and natural.years:
+        years = tuple(natural.years)
+
+    # Continuation: the existing follow-up markers, unless the user reset.
+    if carry != "reset" and plan.followup:
+        carry = "continue"
+    if carry != "reset":
+        for key in DIMENSIONS:
+            value = (previous or {}).get(key)
+            if key not in scope and isinstance(value, str) and value.strip() and not (
+                excluded.get(key) and any(
+                    (regions_equivalent(v, value) if key == "region" else v.casefold() == value.casefold())
+                    for v in excluded[key])
+            ):
+                scope[key] = ScopeValue(value.strip(), "inherited")
+
+    if "retrieve:request" in evidence and (scope.get("variable") is None or scope["variable"].source != "typed"):
+        operation = UNKNOWN
+        evidence.remove("retrieve:request")
+
+    required = {
+        RETRIEVE: ("variable",),
+        CALCULATE: ("workspace_code", "model", "variable", "scenario", "region"),
+        COMPARE: ("variable",),
+    }.get(operation, ())
+    unresolved = tuple(d for d in required if d not in scope)
+
+    return TurnIntent(
+        operation=operation,
+        text=original,
+        routed_text=routed,
+        enumerate=enumerate_dim,
+        calculation=calculation,
+        scope=scope,
+        years=years,
+        excluded={k: tuple(v) for k, v in excluded.items()},
+        grouping=tuple(grouping),
+        no_values=no_values,
+        concept=concept,
+        carry=carry,
+        unresolved=unresolved,
+        ambiguities=tuple(ambiguities),
+        evidence=tuple(evidence),
+    )
+
+
+def safe_interpret(text: str, catalogue: TurnCatalogue, *, previous: Mapping | None = None) -> TurnIntent | None:
+    """``interpret_turn`` that never breaks routing: None on any failure."""
+    try:
+        return interpret_turn(text, catalogue, previous=previous)
+    except Exception:  # pragma: no cover - defensive; routing falls back to legacy gates
+        return None
+
+
+def iter_operations() -> Iterable[str]:
+    return iter(OPERATIONS)

@@ -72,6 +72,7 @@ UNIT_TEST_MODULES = [
     "test_workflow_report_regressions.py",
     "test_review_acceptance.py",
     "test_natural_scientific_queries.py",
+    "test_turn_intent.py",
 ]
 
 REAL_DATA_TEST_MODULES = ["test_golden_real_data.py", "test_identity_real_data.py",

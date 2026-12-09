@@ -65,6 +65,7 @@ from scientific_intent import scientific_intent
 from scientific_binding import Binding, scientific_request, bind_scientific_resolved, binding_message
 from scientific_calculation import calculate_scientific, calculation_message, scientific_metadata
 from natural_scientific import NaturalScientific, natural_scientific
+from turn_intent import TurnCatalogue, TurnIntent, safe_interpret, turn_intent_scope
 from canonical_identity import (
     cache_identity,
     identity_index,
@@ -8711,13 +8712,35 @@ class MultiAgentManager:
         # The scenario codes of the loaded records, not presentation lists.
         records = (getattr(self, "shared_resources", None) or {}).get("ts")
         scenarios = distinct_values(records, "scenario") if isinstance(records, list) else ()
+        # One typed interpretation of this turn (see turn_intent).
+        intent = self._interpret_turn(query)
+        self.last_turn_intent = intent
+        if intent is not None:
+            self.logger.debug("turn intent: %s", intent.summary())
         try:
             # A scenario code typed verbatim ("scenario Baseline") is matched
             # exactly for the whole turn; family wording keeps the family.
-            with exact_scenario_scope(str(query or ""), scenarios, user_turn=True):
+            with exact_scenario_scope(str(query or ""), scenarios, user_turn=True), turn_intent_scope(intent):
                 return self._route_query_turn(query, history)
         finally:
             TURN_ANALYSIS_INTENT.reset(token)
+
+    def _turn_catalogue(self) -> TurnCatalogue:
+        resources = getattr(self, "shared_resources", None) or {}
+        key = (id(resources.get("ts")), id(getattr(self, "entity_extractor", None)))
+        cached = self.__dict__.get("_turn_catalogue_cache")
+        if not cached or cached[0] != key:
+            cached = (key, TurnCatalogue.from_resources(resources, getattr(self, "entity_extractor", None)))
+            self.__dict__["_turn_catalogue_cache"] = cached
+        return cached[1]
+
+    def _interpret_turn(self, query: str) -> Optional[TurnIntent]:
+        bare = re.sub(r"^(?:\s*you:\s*)+", "", str(query or ""), flags=re.IGNORECASE)
+        try:
+            catalogue = self._turn_catalogue()
+        except Exception:  # pragma: no cover - never let the interpretation break routing
+            return None
+        return safe_interpret(bare, catalogue, previous=dict(self.last_entities or {}))
 
     def _route_query_turn(self, query: str, history: Optional[List[Tuple[str, str]]] = None) -> str:
         """Route the query to the appropriate agent using LLM-based classification."""
