@@ -8999,12 +8999,12 @@ class MultiAgentManager:
         intent = current_turn_intent()
         if intent is not None and intent.operation == EXPLAIN:
             return self._explanation_answer(intent, history)
-        # Results of an exactly named scenario, without a variable: ask for the
-        # variable; never widen the scenario to its family.
         # A model left aside without naming the model to show: the data path
         # cannot leave out one model family, so no values are retrieved.
         if intent is not None and intent.excluded.get("model") and intent.typed("model") is None:
             return self._model_exclusion_needs_model(intent)
+        # Results of an exactly named scenario, without a variable: ask for the
+        # variable; never widen the scenario to its family.
         exact_scenario = intent.typed("scenario") if intent is not None else None
         if exact_scenario is not None and "scenario:unknown" in intent.ambiguities:
             return self._exact_scenario_needs_variable(exact_scenario.value)
