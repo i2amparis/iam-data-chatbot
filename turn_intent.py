@@ -261,18 +261,21 @@ def _resolve_entity(phrase: str, catalogue: TurnCatalogue) -> tuple[str, str] | 
     if not value:
         return None
     low = value.casefold()
-    for code in catalogue.workspaces:
-        if code.casefold() == low:
-            return ("workspace_code", code)
-    for name in catalogue.models:
-        if name.casefold() == low:
-            return ("model", name)
-    for code in catalogue.scenarios:
-        if code == value:
-            return ("scenario", code)
-    for variable in catalogue.variables:
-        if variable.casefold() == low:
-            return ("variable", variable)
+
+    def same(labels) -> str | None:
+        # The typed case first, then a fixed order: never set iteration order.
+        matches = sorted((label for label in labels if label.casefold() == low), key=lambda l: (l != value, l))
+        return matches[0] if matches else None
+
+    for dimension, labels in (("workspace_code", catalogue.workspaces), ("model", catalogue.models)):
+        found = same(labels)
+        if found:
+            return (dimension, found)
+    if value in catalogue.scenarios:
+        return ("scenario", value)
+    found = same(catalogue.variables)
+    if found:
+        return ("variable", found)
     region = ""
     try:
         region = extract_region_from_query(value, catalogue.region_dict, list(catalogue.regions))
@@ -280,10 +283,8 @@ def _resolve_entity(phrase: str, catalogue: TurnCatalogue) -> tuple[str, str] | 
         region = ""
     if region:
         return ("region", region)
-    for code in catalogue.regions:
-        if code.casefold() == low:
-            return ("region", code)
-    return None
+    found = same(catalogue.regions)
+    return ("region", found) if found else None
 
 
 def _definitional_subject(text: str) -> str | None:

@@ -5831,7 +5831,7 @@ class MultiAgentManager:
         runtime_models = sorted(self._turn_catalogue().models, key=str.casefold)
         left_aside: list[str] = []
         for label in intent.excluded.get("model", ()):
-            members = resolve_model_family_members(label, runtime_models) or [label]
+            members = sorted(resolve_model_family_members(label, runtime_models) or [], key=str.casefold)
             left_aside.extend(m for m in [label, *members] if m not in left_aside)
         excluded = {m.casefold() for m in left_aside}
         remaining = [

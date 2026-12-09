@@ -382,3 +382,11 @@ class ManagerModelExclusion(unittest.TestCase):
                                         'Leave USA aside and give me World in 2050 instead.')
         self.assertNotEqual(manager.last_route_decision['reason'], 'model exclusion needs a named model')
         self.assertIn('45,595', answer)
+
+
+class ExclusionLabelCase(unittest.TestCase):
+    def test_excluded_label_keeps_the_typed_case_whatever_the_set_order(self):
+        for typed, expected in (('GCAM', 'GCAM'), ('gcam', 'gcam'), ('Gcam', 'GCAM')):
+            with self.subTest(typed=typed):
+                intent = read(f'Ignore {typed} and show the same for the other models.')
+                self.assertEqual(dict(intent.excluded), {'model': (expected,)})
