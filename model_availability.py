@@ -278,6 +278,9 @@ def prior_scope(route, history, turn, target):
     return Scope(scope.workspace, scope.model, target)
 
 
+_FAIL_CLOSED = frozenset({'ambiguous_model', 'model_id_conflict'})
+
+
 def route_availability(manager, query, history, *, model_allowed):
     explicit = entity_scope(query) or restricted_scope(query) or explicit_scope(query)
     target = followup_target(query)
@@ -306,9 +309,17 @@ def route_availability(manager, query, history, *, model_allowed):
             # case-only or curated/explicit mappings within this workspace only.
             resolution = resolve_model(index, scope.workspace, model_label)
             if resolution.status == 'resolved':
-                rows = [series.record for series in index.rows(scope.workspace, resolution.model_name)] or rows
+                # Exactly the resolved source model's rows; never the full set.
+                rows = [series.record for series in index.rows(scope.workspace, resolution.model_name)]
                 resolved = True
-        result = (project_entity if isinstance(scope, EntityScope) else project)(scope, rows, model_resolved=resolved)
+        if resolution is not None and resolution.status in _FAIL_CLOSED:
+            # One raw label covering several source models (several modelIds, or
+            # several case variants) is never projected from the unresolved rows.
+            # unknown_model / unverified_mapping still project: the exact raw-name
+            # filter in project() cannot match any row, so they answer no_data.
+            result = Projection(resolution.status)
+        else:
+            result = (project_entity if isinstance(scope, EntityScope) else project)(scope, rows, model_resolved=resolved)
         where = scope.describe()
         if result.status == 'ok' and isinstance(scope, EntityScope):
             answer = f'Found {result.finite_rows} series rows with finite observations for {where}.'

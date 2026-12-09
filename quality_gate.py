@@ -70,6 +70,7 @@ UNIT_TEST_MODULES = [
     "test_explicit_entity_availability_manager.py",
     "test_qwen_audit_fixes.py",
     "test_workflow_report_regressions.py",
+    "test_review_acceptance.py",
 ]
 
 REAL_DATA_TEST_MODULES = ["test_golden_real_data.py", "test_identity_real_data.py"]

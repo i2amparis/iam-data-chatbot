@@ -191,8 +191,18 @@ class ManagerAvailabilityRoute(unittest.TestCase):
         self.assertNotIn('CP_EI', answer)
 
     def test_unique_case_variant_is_disclosed(self):
-        _, (answer,) = self.ask('Which scenarios have Emissions|CO2 data for World from model E3ME?')
+        # Within world-headed only `e3me` exists: the case variant is unique there.
+        _, (answer,) = self.ask('In workspace world-headed, which scenarios have Emissions|CO2 data for World '
+                                'from model E3ME?')
         self.assertIn('read as source model `e3me`', answer)
+
+    def test_identity_uses_all_source_models_not_only_those_with_the_variable(self):
+        # Review finding 1: decipher's E3ME (67280) reports no Emissions|CO2, but it
+        # is still a source model named E3ME; unscoped, "E3ME" must not become e3me.
+        _, (answer,) = self.ask('Which scenarios have Emissions|CO2 data for World from model E3ME?')
+        self.assertIn('67280', answer)
+        self.assertIn('63136', answer)
+        self.assertNotIn('read as source model', answer)
 
     def test_named_model_without_the_variable_gives_no_data_not_all_models(self):
         _, (answer,) = self.ask('Which scenarios have Emissions|CO2 data for World from model ices?')
@@ -204,6 +214,25 @@ class ManagerAvailabilityRoute(unittest.TestCase):
         _, (answer,) = self.ask('Which scenarios have GDP|MER data for IND from model ICES-XPS?')
         self.assertIn('not an exact source model name', answer)
         self.assertNotIn('Scenarios (', answer)
+
+    def test_elliptical_follow_up_to_unresolved_model_asks_again(self):
+        # Review finding 3: the unresolved model filter must not silently disappear.
+        _, (first, second) = self.ask('Which scenarios have GDP|MER data for IND from model ICES-XPS?',
+                                      'And for Emissions|CO2?')
+        self.assertIn('not an exact source model name', first)
+        self.assertIn('named model `ICES-XPS`, which is not resolved yet', second)
+        self.assertIn('ICES-XPS 1.1', second)
+        self.assertNotIn('Scenarios (', second)
+        self.assertNotIn('multiple', second)
+
+    def test_new_question_or_named_model_after_unresolved_model_is_answered(self):
+        _, (_, independent) = self.ask('Which scenarios have GDP|MER data for IND from model ICES-XPS?',
+                                       'Which scenarios have Emissions|CO2 data for World from model gcam?')
+        self.assertNotIn('not resolved yet', independent)
+        self.assertIn('Model: `gcam`', independent)
+        _, (_, named) = self.ask('Which scenarios have GDP|MER data for IND from model ICES-XPS?',
+                                 'And for model ices?')
+        self.assertNotIn('not resolved yet', named)
 
     def test_net_zero_study_is_a_study_and_follow_up_keeps_scope(self):
         manager, answers = self.ask('What were the CO2 emissions of GCAM for World in 2050 in the net-zero study?',

@@ -1472,12 +1472,12 @@ class MultiAgentManager:
                 self._record_route_decision(
                     "data_query", 0.95, "deterministic", "ambiguous model in scoped availability",
                 )
-                return model_candidate_message(
+                return self._remember_unresolved_model(", ".join(guessed), model_candidate_message(
                     ", ".join(guessed),
                     source_model_triples(self.shared_resources.get("ts") or [], guessed, rows_workspace),
                     {str(e.get("code")): str(e.get("title") or e.get("code"))
                      for e in _workspace_entries(self.shared_resources.get("ts") or [])},
-                )
+                ))
             mentioned_models = guessed
 
         def _typed_spelling(value: str) -> str:
@@ -1506,14 +1506,32 @@ class MultiAgentManager:
         # source models sharing a label are never combined; ask instead.
         resolved_models: List[str] = []
         model_notes: List[str] = []
+        # Identity is resolved against every source model of the scope (the
+        # named study, else all studies), not only those reporting this
+        # variable: "GCAM" must not become `gcam` because only `gcam` reports it.
+        index = identity_index(self.shared_resources)
+        if index is not None and index.models:
+            scope_names = (index.models.get(rows_workspace, set()) if rows_workspace
+                           else set().union(*index.models.values()))
+            identity_models = sorted(scope_names | set(all_models))
+        else:
+            identity_models = all_models
         for value in filters["model"]:
-            resolution = resolve_availability_models(value, all_models, scoped=bool(rows_workspace))
+            resolution = resolve_availability_models(value, identity_models, scoped=bool(rows_workspace))
             status, matches = resolution["status"], resolution["models"]
+            if index is not None and status in {"exact", "case_variant"}:
+                # One raw name carrying several modelIds is several source models.
+                ids = set()
+                for (workspace_code, name), model_ids in index.model_ids.items():
+                    if name in matches and (not rows_workspace or workspace_code == rows_workspace):
+                        ids |= set(model_ids)
+                if len(ids) > 1:
+                    status = "ambiguous"
             if status in {"none", "unverified"}:
                 # Family or presentation-only resemblance is not an identity:
                 # offer the candidates, never select one silently.
                 fuzzy = {
-                    str(match) for match in resolve_model_candidates(value, all_models)
+                    str(match) for match in resolve_model_candidates(value, identity_models)
                     if versions_compatible(str(value), str(match))
                 }
                 if fuzzy or matches:
@@ -1530,7 +1548,7 @@ class MultiAgentManager:
                     "data_query", 0.95, "deterministic", "ambiguous model in scoped availability",
                 )
                 message = model_candidate_message if status == "unverified" else model_source_choice_message
-                return message(str(value), sources, titles)
+                return self._remember_unresolved_model(str(value), message(str(value), sources, titles))
             if not matches:
                 matches = [str(value)]  # unknown label: exact comparison gives no data
             elif matches != [str(value)]:
@@ -8597,6 +8615,40 @@ class MultiAgentManager:
             self.logger.warning("Query translation failed: %s", err)
             return ""
 
+    _ELLIPTICAL_FOLLOWUP = re.compile(
+        r"^\s*(?:(?:ok(?:ay)?|so|now|then|also|please)[\s,]+)*(?:and\b|what about\b|how about\b|same\b|for\b)",
+        re.IGNORECASE,
+    )
+
+    def _remember_unresolved_model(self, label: str, message: str) -> str:
+        """Keep an explicitly named but unresolved model for the next turn only."""
+        self.unresolved_model_request = {"label": label, "turn": getattr(self, "current_turn", 0), "message": message}
+        return message
+
+    def _unresolved_model_followup(self, query: str) -> Optional[str]:
+        """An elliptical follow-up to an unresolved model clarification is not
+        answered across all models: the clarification is repeated instead.
+        A new question, or one that names a model, is answered normally."""
+        pending = getattr(self, "unresolved_model_request", None)
+        self.unresolved_model_request = None
+        if not pending or pending.get("turn") != getattr(self, "current_turn", 0) - 1:
+            return None
+        text = str(query or "")
+        words = re.findall(r"[\w|.-]+", text)
+        if not (self._ELLIPTICAL_FOLLOWUP.match(text) or len(words) <= 3):
+            return None
+        if re.search(r"\bmodels?\s+\S", text, re.IGNORECASE):
+            return None
+        names = records_by_field(self.shared_resources.get("ts") or [], "modelName")
+        if any(re.search(r"(?<![\w-])" + re.escape(str(name)) + r"(?![\w-])", text) for name in names if str(name or "").strip()):
+            return None
+        self.unresolved_model_request = dict(pending, turn=getattr(self, "current_turn", 0))
+        self._record_route_decision("data_query", 0.95, "conversation_state", "unresolved model clarification pending")
+        return (
+            f"Your previous question named model `{pending['label']}`, which is not resolved yet, "
+            "so I have not answered this follow-up across other models.\n\n" + pending["message"]
+        )
+
     def route_query(self, query: str, history: Optional[List[Tuple[str, str]]] = None) -> str:
         """Route one user turn; the analytic intent of the user's wording
         ("how much does it change ...") stays available to the data layer
@@ -8617,7 +8669,11 @@ class MultiAgentManager:
         # Exact availability precedes translation, intent splitting and classifier routing.
         availability = route_availability(self, query, history, model_allowed=is_presentable_model_label)
         if availability is not None:
+            self.unresolved_model_request = None
             return availability
+        unresolved = self._unresolved_model_followup(query)
+        if unresolved is not None:
+            return unresolved
         # Never expose a previous availability result on an unrelated turn,
         # including a translation failure that returns before _route_single.
         if getattr(self, "last_route_decision", {}).get("agent") == "model_availability":
