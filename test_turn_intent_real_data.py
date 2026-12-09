@@ -89,7 +89,26 @@ class RealCacheTurnIntent(RealCacheManager):
         'B071': ('electricity generation', 'Secondary Energy|Electricity', 'World', 'World', 2025),
         'B083': ('final energy from liquid fuels', 'Final Energy|Liquids', 'China', 'CHN', 2035),
         'B092': ('total final energy consumption', 'Final Energy', 'EU', 'EU', 2040),
+        'B002': ('total carbon dioxide emissions', 'Emissions|CO2', 'EU', 'EU', 2040),
+        'B005': ('total carbon dioxide emissions', 'Emissions|CO2', 'United States', 'USA', 2030),
+        'B008': ('total carbon dioxide emissions', 'Emissions|CO2', 'Japan', 'JPN', 2060),
     }
+
+    def test_carbon_dioxide_topic_follow_ups(self):
+        for session, region in (('C12', 'BRA'),):
+            turns = SESSIONS[session][0]
+            manager, answers = self.ask(*turns)
+            scope = manager.response_entities()
+            self.assertEqual((scope.get('variable'), scope.get('region')), ('Emissions|CO2', region))
+            self.assertNotIn('low carbon 50', answers[1] + answers[2])
+        manager, answers = self.ask('Report GDP|MER for China in 2045 under baseline scenarios, with source units.',
+                                    'Now a separate question: carbon dioxide emissions for China in 2040.',
+                                    'Keep the carbon dioxide emissions topic for China from my previous question '
+                                    'but change the requested year to 2050.')
+        scope = manager.response_entities()
+        self.assertEqual((scope.get('variable'), scope.get('region'), scope.get('start_year')),
+                         ('Emissions|CO2', 'CHN', 2050))
+        self.assertNotIn('Upstream', answers[2])
 
     def test_numeric_requests_return_values_checked_against_raw_records(self):
         import re

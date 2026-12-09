@@ -917,6 +917,15 @@ def _explicit_refinement(query: str, chosen: str, available: set[str]) -> str:
     return top[0] if len(top) == 1 else chosen
 
 
+_REQUEST_INSTRUCTIONS = re.compile(
+    r"\b(?:state|give|show|include|with|in)\s+(?:the\s+)?(?:source|recorded|reported)\s+units?\b"
+    r"|\b(?:source|recorded)\s+units?\b"
+    r"|\bidentify\s+(?:the\s+)?(?:study|source|workspace)\b"
+    r"|\bkeep(?:ing)?\s+(?:the\s+)?(?:models?|scenarios?|regions?)\s+separate(?:d|ly)?\b",
+    re.IGNORECASE,
+)
+
+
 def preferred_variable_from_query(query: str, available_variables: Iterable[str]) -> str | None:
     q = str(query or "")
     available = set(available_variables or [])
@@ -934,6 +943,9 @@ def preferred_variable_from_query(query: str, available_variables: Iterable[str]
     renewable_variables = renewable_capacity_variables_from_query(q, available)
     if renewable_variables:
         return renewable_variables[0]
+    # Instructions about the answer ("state the source unit", "identify the
+    # study", "keep the models separate") are not words of a variable path.
+    q_evidence = _REQUEST_INSTRUCTIONS.sub(" ", q)
     structural_words = {
         "a", "an", "and", "as", "at", "between", "but", "by", "for", "from",
         "in", "into", "of", "on", "or", "the", "to", "under", "with",
@@ -941,7 +953,7 @@ def preferred_variable_from_query(query: str, available_variables: Iterable[str]
         "keep", "use", "set", "recorded",
     }
     query_tokens = {
-        token for token in re.findall(r"[a-z0-9]+", q.lower())
+        token for token in re.findall(r"[a-z0-9]+", q_evidence.lower())
         if token not in structural_words
     }
     # A region mention ("for the EU") must never be read as evidence for a
@@ -951,16 +963,17 @@ def preferred_variable_from_query(query: str, available_variables: Iterable[str]
     # justify narrowing to a more specific descendant.
     variable_tokens = query_tokens - _REGION_ALIAS_TOKENS - _EXPLANATION_WORDS - CALCULATION_WORDS
 
-    def _refine(candidate: str) -> str:
+    def _refine(candidate: str, evidence: set | None = None) -> str:
         """Prefer a descendant only when its extra path segments are explicitly
         supported by user tokens. This is catalogue-driven, not technology-specific."""
+        evidence = variable_tokens if evidence is None else evidence
         descendants = [value for value in available if value == candidate or value.startswith(candidate + "|")]
         if len(descendants) <= 1:
             return candidate
         base_tokens = set(re.findall(r"[a-z0-9]+", candidate.lower()))
 
         def _supported(segment_token: str) -> bool:
-            return any(_token_supports(qt, segment_token) for qt in variable_tokens)
+            return any(_token_supports(qt, segment_token) for qt in evidence)
 
         def score(value: str):
             value_tokens = set(re.findall(r"[a-z0-9]+", value.lower()))
@@ -973,7 +986,12 @@ def preferred_variable_from_query(query: str, available_variables: Iterable[str]
         return best if score(best)[0] > 0 else candidate
 
     for phrases, candidates in VARIABLE_ALIASES:
-        if any(_contains_phrase(q, phrase) for phrase in phrases):
+        matched_phrases = [phrase for phrase in phrases if _contains_phrase(q, phrase)]
+        if matched_phrases:
+            # Words that already identified the parent ("carbon" in "carbon
+            # dioxide emissions") are not evidence for a descendant ("low carbon 50").
+            consumed = {t for phrase in matched_phrases for t in re.findall(r"[a-z0-9]+", phrase.lower())}
+            alias_evidence = variable_tokens - consumed
             if any(_energy_base_blocked(q, candidate) for candidate in candidates):
                 # The base is too generic given a named carrier/sector. Prefer the
                 # specific descendant the user's words support (e.g. "final energy
@@ -984,20 +1002,20 @@ def preferred_variable_from_query(query: str, available_variables: Iterable[str]
                 # is more honest than silently picking one sub-scope.
                 for candidate in candidates:
                     if candidate in available:
-                        refined = _refine(candidate)
+                        refined = _refine(candidate, alias_evidence)
                         if refined == candidate:
                             continue
                         base_seg = set(re.findall(r"[a-z0-9]+", candidate.lower()))
                         extra_seg = set(re.findall(r"[a-z0-9]+", refined.lower())) - base_seg
                         if all(
-                            any(_token_supports(qt, token) for qt in variable_tokens)
+                            any(_token_supports(qt, token) for qt in alias_evidence)
                             for token in extra_seg
                         ):
                             return refined
                 continue
             for candidate in candidates:
                 if candidate in available:
-                    return _refine(candidate)
+                    return _refine(candidate, alias_evidence)
             # Fallback: accept a variable that starts with the canonical
             # candidate (e.g. "Population" -> "Population|Total"), but never
             # guess between sibling sub-scopes the user did not name. A
@@ -1015,13 +1033,14 @@ def preferred_variable_from_query(query: str, available_variables: Iterable[str]
                     extra = set(re.findall(r"[a-z0-9]+", value.lower())) - base_tokens
                     return any(
                         _token_supports(qt, token) for token in extra
-                        for qt in query_tokens - CALCULATION_WORDS
+                        for qt in query_tokens - CALCULATION_WORDS - consumed
                     )
 
                 supported = [v for v in prefixed if _extra_supported(v)]
                 pool = supported or (prefixed if len(prefixed) == 1 else [])
                 if pool:
-                    return _refine(min(pool, key=lambda value: (value.count("|"), len(value), value)))
+                    return _refine(min(pool, key=lambda value: (value.count("|"), len(value), value)),
+                                   alias_evidence)
     return None
 
 

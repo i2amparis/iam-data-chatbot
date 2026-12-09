@@ -203,3 +203,52 @@ class CanonicalVariableTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AliasWordsAreNotRefinementEvidence(unittest.TestCase):
+    """Words that identified the parent variable never select a descendant."""
+
+    CATALOGUE = [
+        'Emissions|CO2', 'Emissions|CO2|Energy', 'Emissions|CO2|Upstream', 'Emissions|CO2|Upstream|Paper',
+        'Emissions|CO2|Upstream|Paper|Material|low carbon 50', 'Emissions|CO2|AFOLU', 'Emissions|CO2|AFOLU|Land',
+        'Emissions|CO2|AFOLU|Land|Land Use and Land-Use Change', 'Emissions|Kyoto Gases|AFOLU',
+        'Final Energy', 'Final Energy|Geothermal and other renewable sources', 'Final Energy|Industry',
+        'Secondary Energy|Electricity', 'Secondary Energy|Electricity|Wind',
+        'Secondary Energy|Electricity|Wind|Onshore', 'Secondary Energy|Electricity|Wind|Offshore',
+    ]
+
+    def resolve(self, text):
+        from canonical_aliases import preferred_variable_from_query
+        return preferred_variable_from_query(text, self.CATALOGUE)
+
+    def test_total_carbon_dioxide_is_emissions_co2(self):
+        for text in ('total carbon dioxide emissions', 'carbon dioxide for World in 2030',
+                     'What is the reported total carbon dioxide emissions for EU during 2040? Keep the models separate.',
+                     'For World, report total carbon dioxide emissions in 2025 and state the source unit.'):
+            with self.subTest(text=text):
+                self.assertEqual(self.resolve(text), 'Emissions|CO2')
+
+    def test_exact_variable_and_calculation_wording(self):
+        self.assertEqual(self.resolve('Emissions|CO2 for World'), 'Emissions|CO2')
+        self.assertEqual(self.resolve('how much did carbon dioxide emissions change from 2030 to 2050'),
+                         'Emissions|CO2')
+        self.assertEqual(self.resolve('Emissions|CO2|Upstream|Paper for World'), 'Emissions|CO2|Upstream|Paper')
+
+    def test_explicit_sub_variables_are_kept(self):
+        self.assertEqual(self.resolve('upstream emissions from paper'), 'Emissions|CO2|Upstream|Paper')
+        self.assertEqual(self.resolve('total onshore wind electricity for EU'),
+                         'Secondary Energy|Electricity|Wind|Onshore')
+        self.assertEqual(self.resolve('low carbon 50 paper material upstream CO2 emissions'),
+                         'Emissions|CO2|Upstream|Paper|Material|low carbon 50')
+
+    def test_land_use_alias_resolves_to_its_target(self):
+        # The alias names Emissions|CO2|AFOLU; its own words "land use" do not narrow it.
+        self.assertEqual(self.resolve('land use emissions for Brazil'), 'Emissions|CO2|AFOLU')
+        self.assertEqual(self.resolve('Emissions|CO2|AFOLU|Land for Brazil'), 'Emissions|CO2|AFOLU|Land')
+
+    def test_answer_instructions_are_not_variable_words(self):
+        self.assertEqual(self.resolve('For World, report total final energy consumption in 2025 and state the '
+                                      'source unit.'), 'Final Energy')
+        self.assertEqual(self.resolve('Final Energy|Geothermal and other renewable sources for World in 2025, '
+                                      'with the source unit'),
+                         'Final Energy|Geothermal and other renewable sources')
