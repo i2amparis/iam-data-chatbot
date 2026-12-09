@@ -344,3 +344,41 @@ class ScenarioCodeCase(unittest.TestCase):
             with self.subTest(text=text):
                 scope = interpret_turn(text, self.WITH_LOWER).scope['scenario']
                 self.assertEqual((scope.value, scope.exact), expected)
+
+
+class ManagerModelExclusion(unittest.TestCase):
+    """An excluded model family is never selected, even when the data path
+    cannot filter it out."""
+
+    from test_natural_scientific_queries import ManagerRegressions as _Fixture
+    setUpClass = classmethod(_Fixture.setUpClass.__func__)
+    tearDownClass = classmethod(_Fixture.tearDownClass.__func__)
+    ask = _Fixture.ask
+
+    FIRST = 'Show Emissions|CO2 for World in 2050 in the world-headed study.'
+
+    def test_excluded_model_without_a_named_model_retrieves_nothing(self):
+        manager, (_, answer) = self.ask(self.FIRST, 'Ignore GCAM and show the same for the other models.')
+        self.assertIn('Left aside as requested: model `GCAM`', answer)
+        self.assertNotRegex(answer, r'\|\s*-?[\d,]+(?:\.\d+)?\s*\|')
+        self.assertNotIn('|Other', answer)
+        self.assertEqual(manager.last_route_decision['reason'], 'model exclusion needs a named model')
+        remaining = answer.split('other models of the previous result are', 1)[-1]
+        self.assertNotIn('GCAM', remaining.split('Name one')[0])
+
+    def test_naming_the_model_to_show_still_retrieves(self):
+        manager, (_, answer) = self.ask(self.FIRST, 'Ignore GCAM and show Emissions|CO2 for World in 2050 '
+                                                    'for model MUSE in the world-headed study.')
+        self.assertNotEqual(manager.last_route_decision['reason'], 'model exclusion needs a named model')
+        self.assertNotIn('Left aside as requested', answer)
+        self.assertIn('29,678', answer)
+
+    def test_remaining_models_exclude_the_whole_family(self):
+        _, (_, answer) = self.ask(self.FIRST, 'Ignore GCAM and show the same for the other models.')
+        self.assertIn('`MUSE`', answer.split('other models of the previous result are', 1)[-1])
+
+    def test_region_exclusions_are_unaffected(self):
+        manager, (_, answer) = self.ask('Show Emissions|CO2 for USA in 2050 in the net-zero study.',
+                                        'Leave USA aside and give me World in 2050 instead.')
+        self.assertNotEqual(manager.last_route_decision['reason'], 'model exclusion needs a named model')
+        self.assertIn('45,595', answer)

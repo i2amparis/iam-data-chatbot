@@ -93,6 +93,7 @@ from model_aliases import (
     model_family_key,
     normalize_model_name,
     resolve_model_candidates,
+    resolve_model_family_members,
 )
 from utils_query import extract_region_from_query
 from year_filters import YearFilter, extract_year_filter, extract_year_range, is_finite_numeric_value
@@ -5823,6 +5824,41 @@ class MultiAgentManager:
         self._persist_last_entities(scope, response)
         return self._append_relevant_links(response, query, self.last_entities, "data_query")
 
+    def _model_exclusion_needs_model(self, intent: TurnIntent) -> str:
+        """An excluded model is never selected: name the family left aside and
+        the other models of the previous result, and retrieve nothing."""
+        self.last_links = []
+        runtime_models = sorted(self._turn_catalogue().models, key=str.casefold)
+        left_aside: list[str] = []
+        for label in intent.excluded.get("model", ()):
+            members = resolve_model_family_members(label, runtime_models) or [label]
+            left_aside.extend(m for m in [label, *members] if m not in left_aside)
+        excluded = {m.casefold() for m in left_aside}
+        remaining = [
+            m for m in (getattr(self, "last_result_models", None) or [])
+            if m.casefold() not in excluded and not intent.is_excluded("model", m)
+        ]
+        shown = ", ".join(f"`{m}`" for m in left_aside)
+        lines = [
+            f"Left aside as requested: model {shown}. No values were retrieved: the data path cannot "
+            "leave out one model family on its own, so a table here could still contain the model you excluded."
+        ]
+        if remaining:
+            scope = dict(self.last_entities or {})
+            variable, region, year = scope.get("variable"), scope.get("region"), scope.get("start_year")
+            where = " ".join(filter(None, [
+                f"{variable}" if variable else "", f"for {region}" if region else "", f"in {year}" if year else "",
+            ]))
+            example = f"Show {where} for model {remaining[-1]}." if where else f"Show results for model {remaining[-1]}."
+            lines.append(
+                "The other models of the previous result are " + ", ".join(f"`{m}`" for m in remaining)
+                + f". Name one to see its values, for example: \"{example}\""
+            )
+        else:
+            lines.append("Name the model whose values you want to see.")
+        self._record_route_decision("data_query", 0.95, "deterministic", "model exclusion needs a named model")
+        return "\n\n".join(lines)
+
     def _exact_scenario_needs_variable(self, scenario: str) -> str:
         """Clarification for an exact scenario named without a variable."""
         records = (self.shared_resources or {}).get("ts") or []
@@ -8965,6 +9001,10 @@ class MultiAgentManager:
             return self._explanation_answer(intent, history)
         # Results of an exactly named scenario, without a variable: ask for the
         # variable; never widen the scenario to its family.
+        # A model left aside without naming the model to show: the data path
+        # cannot leave out one model family, so no values are retrieved.
+        if intent is not None and intent.excluded.get("model") and intent.typed("model") is None:
+            return self._model_exclusion_needs_model(intent)
         exact_scenario = intent.typed("scenario") if intent is not None else None
         if exact_scenario is not None and "scenario:unknown" in intent.ambiguities:
             return self._exact_scenario_needs_variable(exact_scenario.value)

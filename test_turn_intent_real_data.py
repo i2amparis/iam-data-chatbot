@@ -148,5 +148,14 @@ class RealCacheTurnIntent(RealCacheManager):
         self.assertEqual(set(series), {'Baseline'})
         self.assertIn('45,595', answer)
 
+    def test_excluded_model_family_is_never_selected(self):
+        manager, (_, answer) = self.ask('Show Emissions|CO2 for World in 2050 in the world-headed study.',
+                                        'Ignore GCAM and show the same for the other models.')
+        self.assertIn('Left aside as requested: model `GCAM`', answer)
+        self.assertNotIn('|Other', answer)
+        self.assertNotRegex(answer, r'\|\s*-?[\d,]+(?:\.\d+)?\s*\|')
+        remaining = answer.split('other models of the previous result are', 1)[-1].split('Name one')[0]
+        self.assertEqual(re.findall(r'`([^`]+)`', remaining), ['E3ME', 'GEMINI-E3', 'MUSE'])
+
 if __name__ == '__main__':
     unittest.main()
