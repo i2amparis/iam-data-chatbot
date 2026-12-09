@@ -22,6 +22,8 @@ from canonical_aliases import (
     renewable_capacity_variables_from_query,
     rank_catalogue_variable_matches,
     regions_equivalent,
+    exact_scenario_labels,
+    exact_scenario_scope,
     scenario_in_family,
     SCENARIO_FAMILY_PATTERNS,
 )
@@ -65,7 +67,10 @@ def _scenario_is_family_label(scenario_match: str) -> bool:
     Such labels map to many dataset codes, so an availability precheck must not
     gate on the verbatim label — the family-aware filter does the precise match.
     """
-    return bool(scenario_match) and scenario_match in SCENARIO_FAMILY_PATTERNS
+    return (
+        bool(scenario_match) and scenario_match in SCENARIO_FAMILY_PATTERNS
+        and scenario_match not in exact_scenario_labels()
+    )
 from simple_plotter import simple_plot_query, simple_plot_query_with_entities
 from canonical_identity import ambiguous_display_label, model_source_choice_message, versions_compatible
 from model_aliases import (
@@ -1091,6 +1096,9 @@ def unknown_comparison_region(question: str, regions, models=(), scenarios=(), v
     if not extract_region_from_query(parts[0], region_dict, list(regions)):
         return None
     for part in parts[1:]:
+        # "between the Baseline and CP_EI scenarios" compares scenarios, not places.
+        if re.search(r"\b(?:scenarios?|pathways?)\b", part, re.I):
+            continue
         unknown = unknown_named_region(
             "for " + part, regions, models, scenarios, variables,
         )
@@ -3079,6 +3087,22 @@ def _comparison_tables(question: str, records: list, entities: dict) -> str:
 
 
 def _data_query(
+    question: str,
+    model_data: list,
+    ts_data: list,
+    history: list | None = None,
+    forced_entities: dict | None = None,
+    metadata: Any | None = None,
+    allow_plots: bool = True,
+) -> str:
+    """Process a user query; a scenario code typed verbatim is matched exactly."""
+    with exact_scenario_scope(question if isinstance(question, str) else "", distinct_values(ts_data, "scenario")):
+        return _data_query_scoped(
+            question, model_data, ts_data, history, forced_entities, metadata, allow_plots,
+        )
+
+
+def _data_query_scoped(
     question: str,
     model_data: list,
     ts_data: list,

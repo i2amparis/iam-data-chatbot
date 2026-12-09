@@ -26,6 +26,24 @@ _WORDS = {
 _QUALIFIED_DIMENSION = re.compile(
     r"\b(?:for|from|of|by|under|with|in|using)\s+(?:the\s+)?"
     r"(?:model|scenario|pathway|region|country|variable|indicator)\s+(?!(?:and|or)\b)[^\s?!,;]+"
+    # A field in a comma-separated scope: "..., scenario Baseline, region World".
+    r"|(?:^|[,;:])\s*(?:model|scenario|pathway|region|country|variable|indicator|unit)\s+(?!(?:and|or)\b)[^?!,;]+"
+    # A value before its dimension: "for the GCAM model", "in the net-zero study".
+    r"|\b(?:for|from|of|by|under|with|in|using)\s+(?:the\s+)?"
+    r"(?!(?:each|every|all|any|which|what|these|those|both|other|different|several|many)\b)"
+    r"[^\s?!,;]+\s+(?:model|scenario|pathway|study|workspace)\b"
+)
+
+# Words that ask what exists, as opposed to "what"/"which" alone, which also
+# open plain value questions ("What are the values in 2050?").
+_AVAILABILITY_WORDS = re.compile(
+    r"\b(?:available|availability|can\s+i|can\s+be|report|reports|provide|provides|provided|"
+    r"cover|covers|(?:have|has|with)\s+(?:any\s+)?data|exists?|includes?)\b"
+)
+# A request for numbers in explicit years.
+_NUMERIC_REQUEST = re.compile(
+    r"\b(?:values?|numbers?|how\s+much|absolute\s+change|percentage\s+(?:change|reduction))\b"
+    r"|\bwhat\s+(?:is|was|are|were)\s+the\b(?!\s+(?:list|set|range|names?)\b)"
 )
 
 
@@ -141,13 +159,7 @@ def build_query_plan(
     ))
     model_comparison = comparison_language and len(models) >= 2
 
-    availability_language = bool(
-        re.search(
-            r"\b(?:available|availability|can\s+i|can\s+be|report|reports|"
-            r"provide|provides|provided|cover|covers|which|what)\b",
-            lower,
-        )
-    )
+    availability_words = bool(_AVAILABILITY_WORDS.search(lower))
     catalogue_prefix = re.split(r"\b(?:for|in|from|with|under)\b", lower, maxsplit=1)[0]
     explicit_discovery = bool(
         re.match(r"^\s*(?:list|enumerate|identify|retrieve|display)\b", lower)
@@ -156,7 +168,6 @@ def build_query_plan(
             "geographies", "geographic", "regional", "locations", "scenarios", "pathways",
         ))
     )
-    availability_language = availability_language or explicit_discovery
     # A dimension word that only qualifies a named value ("from model GCAM",
     # "under scenario NZE") is a filter, not a requested output list.
     unqualified = _QUALIFIED_DIMENSION.sub(" ", lower)
@@ -176,6 +187,17 @@ def build_query_plan(
         if projection and _contains_word(projection.group(1), words)
     )
     targets = projected_dimensions or mentioned_dimensions
+    # "Which/what" counts as availability only when it projects a dimension
+    # ("which scenarios ..."); numbers asked for explicit years are values.
+    asks_numbers = bool(
+        _NUMERIC_REQUEST.search(lower)
+        and extract_year_filter(q).explicit
+        and not projected_dimensions
+    )
+    availability_language = (
+        (availability_words or bool(projected_dimensions) or explicit_discovery)
+        and not asks_numbers
+    )
 
     negative_plot = bool(
         re.search(

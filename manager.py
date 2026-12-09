@@ -41,6 +41,7 @@ from canonical_aliases import (
     explicit_scenarios_from_query,
     preferred_variable_from_query,
     scenario_family_members,
+    exact_scenario_scope,
     scenario_in_family,
 )
 from link_router import (
@@ -63,6 +64,7 @@ from model_availability import route_availability
 from scientific_intent import scientific_intent
 from scientific_binding import Binding, scientific_request, bind_scientific_resolved, binding_message
 from scientific_calculation import calculate_scientific, calculation_message, scientific_metadata
+from natural_scientific import NaturalScientific, natural_scientific
 from canonical_identity import (
     cache_identity,
     identity_index,
@@ -5798,6 +5800,53 @@ class MultiAgentManager:
         self._persist_last_entities(scope, response)
         return self._append_relevant_links(response, query, self.last_entities, "data_query")
 
+    def _natural_scientific_answer(self, natural: NaturalScientific) -> str:
+        """Run natural-language scientific requests through the strict engine."""
+        self.last_links = []
+        self._conversation().response_scope_override = {}
+        index = identity_index(self.shared_resources)
+        try:
+            cache = cache_identity(self.shared_resources)
+        except OSError:
+            cache = None
+        runs, texts = [], []
+        for request in natural.requests:
+            binding = bind_scientific_resolved(request, index)
+            calculation = calculate_scientific(request, binding)
+            runs.append(scientific_metadata(
+                request, binding, calculation, operation=request.intent.operation, cache=cache,
+            ))
+            texts.append(calculation_message(request, binding, calculation))
+        statuses = [run["calculation_status"] for run in runs]
+        ok = bool(runs) and all(status == "ok" for status in statuses)
+        operation = natural.operation.operation
+        agent = "scientific_calculation" if natural.kind == "requests" and ok else "scientific_pending"
+        self._record_route_decision(
+            agent, 1.0, "deterministic",
+            f"natural scientific request: {natural.kind}; operation: {operation}; "
+            f"calculation: {', '.join(statuses) or 'not run'}",
+        )
+        self.last_route_decision["scientific"] = runs[0] if len(runs) == 1 else {
+            "operation": operation, "calculation_status": "not_run" if not runs else (
+                "ok" if ok else "partial"), "runs": runs,
+        }
+        self.last_route_decision["scientific"]["natural_language"] = {
+            "kind": natural.kind, "operation": operation, "read_as": natural.read_as,
+            "notes": list(natural.notes),
+        }
+        parts = []
+        if natural.read_as and natural.requests:
+            parts.append("Read as: " + "; ".join(f"{k}={v}" for k, v in natural.read_as.items()) + ".")
+        parts.extend(natural.notes)
+        if natural.operation.note and natural.requests:
+            parts.append(natural.operation.note)
+        if natural.message:
+            parts.append(natural.message)
+        if natural.kind == "unsupported" and texts:
+            parts.append("Reported values of each scenario (inputs only; no difference was calculated):")
+        parts.extend(texts)
+        return "\n\n".join(parts)
+
     def _route_single(
         self,
         query: str,
@@ -5838,6 +5887,11 @@ class MultiAgentManager:
                 request, binding, calculation, operation=intent.operation, cache=cache,
             )
             return calculation_message(request, binding, calculation) if request and calculation else binding_message(intent, binding)
+        # The same engine, reached from ordinary wording. Only exact catalogue
+        # labels are read; anything unsettled is asked for, never assumed.
+        natural = natural_scientific(query, identity_index(self.shared_resources))
+        if natural is not None:
+            return self._natural_scientific_answer(natural)
         # Restored sessions can contain a choice issued by the former plot
         # route. Resolve that choice through the numeric-data agent as well.
         if self.clarification_context and self.clarification_context.get("agent_type") == "data_plotting":
@@ -8654,8 +8708,14 @@ class MultiAgentManager:
         ("how much does it change ...") stays available to the data layer
         even when the follow-up is rewritten before reaching it."""
         token = TURN_ANALYSIS_INTENT.set(analysis_intent(query))
+        # The scenario codes of the loaded records, not presentation lists.
+        records = (getattr(self, "shared_resources", None) or {}).get("ts")
+        scenarios = distinct_values(records, "scenario") if isinstance(records, list) else ()
         try:
-            return self._route_query_turn(query, history)
+            # A scenario code typed verbatim ("scenario Baseline") is matched
+            # exactly for the whole turn; family wording keeps the family.
+            with exact_scenario_scope(str(query or ""), scenarios, user_turn=True):
+                return self._route_query_turn(query, history)
         finally:
             TURN_ANALYSIS_INTENT.reset(token)
 
@@ -8681,7 +8741,10 @@ class MultiAgentManager:
             self._conversation().response_scope_override = None
 
         # Preserve literal source labels: neither translate nor split recognized scientific requests.
-        if scientific_intent(re.sub(r"^(?:\s*you:\s*)+", "", str(query or ""), flags=re.IGNORECASE)) is not None:
+        bare_query = re.sub(r"^(?:\s*you:\s*)+", "", str(query or ""), flags=re.IGNORECASE)
+        if scientific_intent(bare_query) is not None or natural_scientific(
+            bare_query, identity_index(self.shared_resources),
+        ) is not None:
             return self._route_single(query, history, context={"last_entities": self.last_entities})
 
         # Greek queries: the normalizer/heuristics only understand English, so

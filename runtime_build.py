@@ -9,7 +9,8 @@ Manifests:
 - ``/query`` (legacy chatbot, ``/status`` build, benchmark ``run_info``):
   v1 covered ``LEGACY_V1_FILES``; v3 adds ``SCIENTIFIC_FILES`` so a change to
   identity resolution, scientific binding/calculation, availability or the model
-  identity map changes the digest.
+  identity map changes the digest. v4 adds ``natural_scientific.py``, the
+  natural-language front end of the scientific engine.
 - Discovery API v1 (``/api/v1/capabilities``): manifest v2, unchanged. Discovery
   does not execute the scientific modules; its digest stays comparable.
 """
@@ -27,10 +28,10 @@ LEGACY_V1_FILES = ('fastapi_app.py', 'manager.py', 'data_utils.py', 'query_extra
 SCIENTIFIC_FILES = ('canonical_identity.py', 'record_labels.py', 'runtime_context.py',
                     'scientific_binding.py', 'scientific_calculation.py', 'scientific_intent.py',
                     'model_availability.py', 'data_metadata.py', 'simple_plotter.py',
-                    'config/model_identity_map.json')
+                    'natural_scientific.py', 'config/model_identity_map.json')
 
 FILES = LEGACY_V1_FILES + SCIENTIFIC_FILES
-QUERY_MANIFEST_VERSION = 3
+QUERY_MANIFEST_VERSION = 4
 
 
 def _fingerprint(root, files, version):

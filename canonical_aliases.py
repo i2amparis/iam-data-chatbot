@@ -1,4 +1,6 @@
 from collections import Counter
+from contextlib import contextmanager
+from contextvars import ContextVar
 from difflib import SequenceMatcher
 from functools import lru_cache
 import math
@@ -361,8 +363,53 @@ SCENARIO_FAMILY_PATTERNS: dict[str, tuple[str, ...]] = {
 }
 
 
+# Family labels that the current question names as one exact scenario code
+# ("scenario Baseline"). For these, ``scenario_in_family`` is False, so every
+# filter and expansion matches the code itself and never ``PR_Baseline``.
+_EXACT_SCENARIO_LABELS: ContextVar[frozenset] = ContextVar("exact_scenario_labels", default=frozenset())
+# Set while a user turn is routed: the decision is taken from the user's own
+# words once, and system rewrites of the question (which can spell a carried
+# family as "scenario Baseline") must not take it again.
+_EXACT_SCENARIO_DECIDED: ContextVar[bool] = ContextVar("exact_scenario_decided", default=False)
+
+
+def exact_family_labels(question: str, scenarios: Iterable[str]) -> frozenset:
+    available = {str(s).strip() for s in scenarios or [] if str(s).strip()}
+    return frozenset(
+        label for label in SCENARIO_FAMILY_PATTERNS
+        if label in available and exact_scenario_request(question, label, available)
+    )
+
+
+@contextmanager
+def exact_scenario_scope(question: str, scenarios: Iterable[str], *, user_turn: bool = False):
+    """Apply exact-code scenario matching for one question.
+
+    ``user_turn`` marks the user's own wording; inside such a scope a nested
+    call (with a rewritten question) keeps the turn's decision unchanged.
+    """
+    if _EXACT_SCENARIO_DECIDED.get() and not user_turn:
+        yield _EXACT_SCENARIO_LABELS.get()
+        return
+    labels = exact_family_labels(question, scenarios)
+    token = _EXACT_SCENARIO_LABELS.set(labels)
+    decided = _EXACT_SCENARIO_DECIDED.set(True) if user_turn else None
+    try:
+        yield labels
+    finally:
+        _EXACT_SCENARIO_LABELS.reset(token)
+        if decided is not None:
+            _EXACT_SCENARIO_DECIDED.reset(decided)
+
+
+def exact_scenario_labels() -> frozenset:
+    return _EXACT_SCENARIO_LABELS.get()
+
+
 def scenario_in_family(record_scenario: str, requested: str) -> bool:
     """True when a dataset scenario code belongs to the requested canonical family."""
+    if str(requested or "").strip() in _EXACT_SCENARIO_LABELS.get():
+        return False
     rs = str(record_scenario or "").strip().lower()
     requested_key = _normalized_catalog_key(requested)
     family = next(
@@ -381,6 +428,48 @@ def scenario_in_family(record_scenario: str, requested: str) -> bool:
 def scenario_family_members(requested: str, available_scenarios: Iterable[str]) -> list[str]:
     """Return the dataset scenario codes that belong to the requested family."""
     return sorted(s for s in (available_scenarios or []) if scenario_in_family(s, requested))
+
+
+_FAMILY_SCOPE_WORDS = r"(?:scenarios|pathways|variants|family|families|runs|cases)"
+
+
+def scenario_family_phrasing(query: str, family: str) -> bool:
+    """Whether the wording asks for a scenario family, not one scenario code.
+
+    "all baseline scenarios", "every baseline variant", "baseline scenarios"
+    and the alias phrases ("business as usual", "current policies") are family
+    requests. "scenario Baseline" or "the Baseline scenario" is not.
+    """
+    q = without_study_references(str(query or ""))
+    phrases = next((p for p, canonical in SCENARIO_ALIASES if canonical == family), ())
+    words = sorted({family.casefold(), *(p.casefold() for p in phrases)}, key=len, reverse=True)
+    word = "(?:" + "|".join(re.escape(w).replace(r"\ ", r"[\s\-]+") for w in words) + ")"
+    if re.search(r"\b(?:all|any|every|each)\s+(?:the\s+|of\s+the\s+)?" + word + r"\b", q, re.I):
+        return True
+    if re.search(r"\b" + word + r"[\s\-]+" + _FAMILY_SCOPE_WORDS + r"\b", q, re.I):
+        return True
+    # A multi-word alias ("business as usual") names the concept, not a code.
+    return any(" " in phrase and _contains_phrase(q, phrase) for phrase in phrases)
+
+
+def exact_scenario_request(query: str, requested: str, available_scenarios: Iterable[str]) -> bool:
+    """True when ``requested`` must match one scenario code exactly.
+
+    That is the case when the code exists in the catalogue and the user typed
+    it verbatim (case-sensitive, as a whole code: ``Baseline`` is not inside
+    ``PR_Baseline``) without family wording. A requested value that is not a
+    family label is always exact. "under baseline" keeps the family; "scenario
+    Baseline" means the code ``Baseline``.
+    """
+    requested = str(requested or "").strip()
+    if not requested:
+        return False
+    if requested not in SCENARIO_FAMILY_PATTERNS:
+        return True
+    if requested not in {str(s).strip() for s in available_scenarios or []}:
+        return False
+    typed = re.search(r"(?<![A-Za-z0-9_\-|])" + re.escape(requested) + r"(?![A-Za-z0-9_\-|])", str(query or ""))
+    return bool(typed) and not scenario_family_phrasing(query, requested)
 
 
 def scenario_scope_tokens_in_query(query: str) -> set[str]:
@@ -767,9 +856,77 @@ def _token_supports(query_token: str, segment_token: str) -> bool:
     )
 
 
+# Words that name an operation on a series, never a part of the series itself:
+# "absolute change" must not select "...|Land Use and Land-Use Change".
+CALCULATION_WORDS = frozenset({
+    "change", "changes", "changed", "absolute", "percentage", "percent", "difference",
+    "differences", "calculate", "calculated", "calculation", "compute", "computed",
+    "reduction", "reductions", "increase", "decrease", "growth",
+})
+
+
+def exact_catalogue_variables_in_query(query: str, available_variables: Iterable[str], *,
+                                       structured_only: bool = False) -> list[str]:
+    """Catalogue variables typed verbatim (case-sensitive), longest first.
+
+    A path counts only as a whole: ``Emissions|CO2`` does not match inside
+    ``Emissions|CO2|Energy``, and a shorter path inside a longer typed path is
+    dropped, so the longest exact path the user wrote is the one named.
+    ``structured_only`` keeps pipe-delimited paths only: a one-word catalogue
+    name such as ``GDP`` is also an ordinary word ("GDP at market exchange rates").
+    """
+    q = str(query or "")
+    found: list[tuple[int, int, str]] = []
+    pool = {str(v) for v in available_variables or [] if str(v).strip()}
+    if structured_only:
+        pool = {v for v in pool if "|" in v}
+    for variable in sorted(pool, key=len, reverse=True):
+        if variable not in q:
+            continue
+        pattern = r"(?<![\w|])" + re.escape(variable) + r"(?![\w]|\|\w)"
+        for match in re.finditer(pattern, q):
+            span = (match.start(), match.end())
+            if not any(start <= span[0] and span[1] <= end for start, end, _ in found):
+                found.append((span[0], span[1], variable))
+    return list(dict.fromkeys(variable for _, _, variable in sorted(found, key=lambda item: -len(item[2]))))
+
+
+_SCOPE_FIELD_WORDS = frozenset({
+    "workspace", "study", "model", "models", "scenario", "scenarios", "region", "regions",
+    "variable", "variables", "unit", "units", "source", "only", "just", "and", "of", "the",
+    "in", "for", "from", "to", "with", "what", "is", "are", "show", "give", "me", "value", "values",
+})
+
+
+def _explicit_refinement(query: str, chosen: str, available: set[str]) -> str:
+    rest = query.replace(chosen, " ")
+    tokens = (set(re.findall(r"[a-z0-9]+", rest.lower())) - _SCOPE_FIELD_WORDS - CALCULATION_WORDS
+              - _REGION_ALIAS_TOKENS - _EXPLANATION_WORDS)
+    base = set(re.findall(r"[a-z0-9]+", chosen.lower()))
+    supported = []
+    for value in available:
+        if not value.startswith(chosen + "|"):
+            continue
+        extra = set(re.findall(r"[a-z0-9]+", value.lower())) - base - {"and", "of", "the", "in", "for"}
+        if extra and all(any(_token_supports(qt, token) for qt in tokens) for token in extra):
+            supported.append((len(extra), value))
+    if not supported:
+        return chosen
+    best = max(size for size, _ in supported)
+    top = [value for size, value in supported if size == best]
+    return top[0] if len(top) == 1 else chosen
+
+
 def preferred_variable_from_query(query: str, available_variables: Iterable[str]) -> str | None:
     q = str(query or "")
     available = set(available_variables or [])
+    # A catalogue variable typed verbatim is the user's choice. It is narrowed
+    # only to a descendant whose every extra segment the user's other words
+    # name ("only electricity" after Final Energy|Industry); calculation, scope
+    # and place words never count, so "absolute change" keeps Emissions|CO2.
+    verbatim = exact_catalogue_variables_in_query(q, available, structured_only=True)
+    if verbatim:
+        return _explicit_refinement(q, verbatim[0], available)
     if re.search(r"\bper\s+capita\b", q, re.IGNORECASE):
         # A normalization qualifier cannot be satisfied by a total series.
         # Restrict aliases/refinement to catalogue variables carrying it.
@@ -792,7 +949,7 @@ def preferred_variable_from_query(query: str, available_variables: Iterable[str]
     # "Intra-EU" leaf of a transport-aviation emissions variable). Region words
     # are scope, not variable qualifiers, so strip them from the tokens used to
     # justify narrowing to a more specific descendant.
-    variable_tokens = query_tokens - _REGION_ALIAS_TOKENS - _EXPLANATION_WORDS
+    variable_tokens = query_tokens - _REGION_ALIAS_TOKENS - _EXPLANATION_WORDS - CALCULATION_WORDS
 
     def _refine(candidate: str) -> str:
         """Prefer a descendant only when its extra path segments are explicitly
@@ -857,7 +1014,8 @@ def preferred_variable_from_query(query: str, available_variables: Iterable[str]
                 def _extra_supported(value: str) -> bool:
                     extra = set(re.findall(r"[a-z0-9]+", value.lower())) - base_tokens
                     return any(
-                        _token_supports(qt, token) for token in extra for qt in query_tokens
+                        _token_supports(qt, token) for token in extra
+                        for qt in query_tokens - CALCULATION_WORDS
                     )
 
                 supported = [v for v in prefixed if _extra_supported(v)]
