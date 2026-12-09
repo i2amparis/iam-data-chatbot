@@ -61,8 +61,9 @@ from model_profiles import (
 from query_plan import ScopePatch, build_query_plan, render_scope_query
 from model_availability import route_availability
 from scientific_intent import scientific_intent
-from scientific_binding import Binding, scientific_request, bind_scientific, binding_message
-from scientific_calculation import calculate_scientific, calculation_message
+from scientific_binding import Binding, scientific_request, bind_scientific_resolved, binding_message
+from scientific_calculation import calculate_scientific, calculation_message, scientific_metadata
+from canonical_identity import cache_identity, identity_index
 from electricity_comparison import parse_electricity_comparison
 from contextual_variable import replacement_target, replacement_scope, selected_rows
 from contextual_year import parse_temporal_edit, temporal_scope, temporal_description
@@ -5685,12 +5686,24 @@ class MultiAgentManager:
             self.last_links = []
             self._conversation().response_scope_override = {}
             request = scientific_request(query)
-            binding = bind_scientific(request, self.shared_resources.get("ts")) if request else Binding("invalid_request")
+            # Resolve through raw source identities (captured before label
+            # normalization), never through presentation aliases or families.
+            binding = (
+                bind_scientific_resolved(request, identity_index(self.shared_resources))
+                if request else Binding("invalid_request")
+            )
             calculation = calculate_scientific(request, binding) if request else None
             status = calculation.status if calculation else binding.status
             self._record_route_decision(
                 "scientific_calculation" if status == "ok" else "scientific_pending", 1.0, "deterministic",
                 f"scientific intent recognized; exact binding: {binding.status}; calculation: {status}; operation: {intent.operation}",
+            )
+            try:
+                cache = cache_identity(self.shared_resources)
+            except OSError:
+                cache = None
+            self.last_route_decision["scientific"] = scientific_metadata(
+                request, binding, calculation, operation=intent.operation, cache=cache,
             )
             return calculation_message(request, binding, calculation) if request and calculation else binding_message(intent, binding)
         # Restored sessions can contain a choice issued by the former plot

@@ -1,0 +1,4 @@
+{
+  "_comment": "Explicit, verified mappings from a requested model label to one raw source model in one workspace. Used by canonical_identity.resolve_model for scientific operations and model availability. Add an entry only with evidence that the source model is that model (for example, confirmation by the data provider). Every field is required; an entry is ignored unless source_model_name and source_model_id both occur in that workspace of the loaded records. Example (unverified, therefore not listed): world-headed 'ices' (modelId 53244) is presented as 'ICES-XPS' by a prefix heuristic, but the catalogue lists ICES-XPS 1.0 (93184) and 1.1 (86978) and neither modelId matches.",
+  "mappings": []
+}

@@ -8,6 +8,7 @@ from data_metadata import DataMetadata, build_metadata_with_cache
 from link_catalog import DEFAULT_OUTPUT as DEFAULT_LINK_CATALOG
 from model_aliases import register_model_display_names
 from record_labels import normalize_record_labels
+from canonical_identity import SourceIdentityIndex
 
 
 @dataclass
@@ -29,6 +30,8 @@ class RuntimeContext:
     workspace_lookup: dict[str, list[dict]] = field(default_factory=dict)
     results_source_path: str = ""
     results_timestamp: str = ""
+    # Raw source identities, captured before label normalization.
+    source_identity: SourceIdentityIndex | None = None
 
     def get(self, key: str, default: Any = None) -> Any:
         return getattr(self, key, default)
@@ -56,6 +59,7 @@ class RuntimeContext:
             "workspace_lookup": self.workspace_lookup,
             "results_source_path": self.results_source_path,
             "results_timestamp": self.results_timestamp,
+            "source_identity": self.source_identity,
         }
 
 
@@ -99,6 +103,9 @@ def build_runtime_context(
     register_model_display_names(
         record.get("modelName") for record in (models or []) if isinstance(record, dict)
     )
+    # Normalization below rewrites labels in place (and merges model labels
+    # across source modelIds); keep the labels as received for exact binding.
+    source_identity = SourceIdentityIndex.capture(ts)
     # Before anything indexes the records: merge whitespace/case variants of
     # labels so each variable, region, model and unit has one spelling.
     label_changes = normalize_record_labels(ts)
@@ -117,4 +124,5 @@ def build_runtime_context(
         workspace_lookup=workspace_lookup or build_workspace_lookup(ts),
         results_source_path=results_source_path,
         results_timestamp=results_timestamp,
+        source_identity=source_identity,
     )

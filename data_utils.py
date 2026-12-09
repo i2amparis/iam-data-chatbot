@@ -67,6 +67,7 @@ def _scenario_is_family_label(scenario_match: str) -> bool:
     """
     return bool(scenario_match) and scenario_match in SCENARIO_FAMILY_PATTERNS
 from simple_plotter import simple_plot_query, simple_plot_query_with_entities
+from canonical_identity import versions_compatible
 from model_aliases import (
     display_model_label,
     extract_model_hint,
@@ -3202,7 +3203,9 @@ def _data_query(
     ts_model_names = sorted(distinct_values(ts_data, "modelName"))
     if forced_model and forced_model not in ts_model_names:
         canonical_forced_model = match_model_name(forced_model, ts_model_names)
-        if canonical_forced_model:
+        # Never substitute another version: "GCAM-PR 7.0" must not become the
+        # "GCAM-PR 5.3" of the selected study (the request then has no data).
+        if canonical_forced_model and versions_compatible(forced_model, canonical_forced_model):
             forced_model = canonical_forced_model
     # Recognize an explicit "from <model>" clause the extractor missed (e.g.
     # "CO2 emissions for EU from E3ME"). Matching the isolated token avoids the
@@ -3212,7 +3215,7 @@ def _data_query(
         _from_model = re.search(r"\bfrom\s+([A-Za-z0-9][\w\-\.]*)\s*$", question, re.IGNORECASE)
         if _from_model:
             _resolved_from = match_model_name(_from_model.group(1).strip(), ts_model_names)
-            if _resolved_from:
+            if _resolved_from and versions_compatible(_from_model.group(1).strip(), _resolved_from):
                 forced_model = _resolved_from
 
     # Resolve exact user wording before deciding whether a numeric slice spans

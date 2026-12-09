@@ -37,6 +37,7 @@ from utils_query import (
     resolve_natural_language_variable_ranked,
     format_region_label,
 )
+from canonical_identity import versions_compatible
 from model_aliases import (
     display_model_label,
     is_presentable_model_label,
@@ -77,7 +78,8 @@ def _canonical_ts_model(model: str | None, ts_data) -> str | None:
     if model in ts_model_names:
         return model
     canonical = match_model_name(model, ts_model_names)
-    return canonical or model
+    # Never substitute another version of a versioned request.
+    return canonical if canonical and versions_compatible(model, canonical) else model
 
 
 def _is_capacity_additions_mismatch(question: str, variable: str | None) -> bool:
