@@ -5822,6 +5822,48 @@ class MultiAgentManager:
         self._persist_last_entities(scope, response)
         return self._append_relevant_links(response, query, self.last_entities, "data_query")
 
+    def _exact_scenario_needs_variable(self, scenario: str) -> str:
+        """Clarification for an exact scenario named without a variable."""
+        records = (self.shared_resources or {}).get("ts") or []
+        rows = records_by_field(records, "scenario").get(scenario, []) if isinstance(records, list) else []
+        studies: Dict[str, Tuple[set, set]] = {}
+        for row in rows:
+            code = str(row.get("workspace_code") or "").strip()
+            if code:
+                models, variables = studies.setdefault(code, (set(), set()))
+                models.add(str(row.get("modelName") or ""))
+                variables.add(str(row.get("variable") or ""))
+        # Other codes containing this code as a word ("PR_Baseline", "Baseline_HP").
+        word = re.compile(r"(?<![A-Za-z0-9])" + re.escape(scenario) + r"(?![A-Za-z0-9])", re.IGNORECASE)
+        family = [s for s in distinct_values(records, "scenario") if s != scenario and word.search(s)] \
+            if isinstance(records, list) else []
+        self.last_links = []
+        self._conversation().response_scope_override = {}
+        self._record_route_decision("data_query", 1.0, "deterministic", "exact scenario named without a variable")
+        lines = [f"You asked for the exact scenario `{scenario}` only."]
+        if family:
+            shown = ", ".join(f"`{s}`" for s in sorted(family, key=str.casefold)[:4])
+            more = f" and {len(family) - 4} more" if len(family) > 4 else ""
+            lines[0] += f" Related scenarios such as {shown}{more} are not included."
+        if studies:
+            listing = "; ".join(
+                f"`{code}` ({len(models)} model{'s' if len(models) != 1 else ''}, "
+                f"{len(variables)} variable{'s' if len(variables) != 1 else ''})"
+                for code, (models, variables) in sorted(studies.items())
+            )
+            lines.append(
+                f"`{scenario}` occurs in {len(studies)} stud{'ies' if len(studies) != 1 else 'y'}, "
+                f"as separate source records that are not combined: {listing}."
+            )
+            lines.append(
+                "To show its results I need a variable, and preferably the study, region and year, for example: "
+                f"\"<variable> for <region> in <year>, scenario {scenario}, in the <study> study\"."
+            )
+        else:
+            lines = [f"No loaded record has the scenario code `{scenario}`. No similar scenario or scenario "
+                     "family was substituted; please check the exact code."]
+        return "\n\n".join(lines)
+
     _EXPLANATION_UNAVAILABLE = (
         "I could not produce an explanation right now. No data was retrieved and no value was "
         "substituted for the explanation you asked for. Please try again in a moment."
@@ -7564,6 +7606,7 @@ class MultiAgentManager:
         if (
             _looks_like_category_list_request(query, "scenarios")
             and not scope_patch
+            and not _values_requested()
             and not re.search(r"\b(?:for|across)\s+(?:all\s+)?available\s+scenarios\b", query, re.IGNORECASE)
         ):
             agent = self.agents.get("data_query")
@@ -8896,6 +8939,16 @@ class MultiAgentManager:
         intent = current_turn_intent()
         if intent is not None and intent.operation == EXPLAIN:
             return self._explanation_answer(intent, history)
+        # Results of an exactly named scenario, without a variable: ask for the
+        # variable; never widen the scenario to its family.
+        exact_scenario = intent.typed("scenario") if intent is not None else None
+        if exact_scenario is not None and "scenario:unknown" in intent.ambiguities:
+            return self._exact_scenario_needs_variable(exact_scenario.value)
+        if (
+            intent is not None and intent.operation == RETRIEVE and "variable" in intent.unresolved
+            and exact_scenario is not None and exact_scenario.exact
+        ):
+            return self._exact_scenario_needs_variable(exact_scenario.value)
 
         # Exact availability precedes translation, intent splitting and classifier routing.
         availability = None if _values_requested() else route_availability(

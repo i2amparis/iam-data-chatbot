@@ -230,7 +230,7 @@ _RETRIEVE_VERB = re.compile(
     r"\b(?:report|show|give|display|get|retrieve|fetch|find|provide|tell\s+me)\b", re.IGNORECASE)
 _EXACT_CALLED = re.compile(
     r"\b(?:only\s+)?(?:the\s+)?(?:exact\s+)?scenario\s+(?:called|named|labelled|labeled|code)\s+[\"'`]?"
-    r"(?P<code>[A-Za-z0-9][\w\-+.]*)", re.IGNORECASE)
+    r"(?P<code>[A-Za-z0-9](?:[\w\-+.]*[\w+])?)", re.IGNORECASE)
 _SENTENCES = re.compile(r"(?<=[.?!])\s+")
 
 
@@ -452,6 +452,12 @@ def interpret_turn(
     if called and called.group("code") in catalogue.scenarios:
         exact_codes = [called.group("code")] + [c for c in exact_codes if c != called.group("code")]
         evidence.append("scenario:called")
+    elif called:
+        # An exact code that no loaded record has: kept as typed, never replaced
+        # by a similar code or by its family.
+        exact_codes = [called.group("code")]
+        ambiguities.append("scenario:unknown")
+        evidence.append("scenario:called-unknown")
     if exact_codes:
         scope["scenario"] = ScopeValue(exact_codes[0], "typed")
         if len(exact_codes) > 1:

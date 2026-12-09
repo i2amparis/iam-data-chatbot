@@ -6,6 +6,7 @@ against the local cache, not an upstream verification. Skipped without a
 cache or with IAM_SKIP_REAL_DATA_TESTS=1; run by quality_gate.py --real-data.
 """
 import os
+import re
 import unittest
 
 from test_natural_scientific_real_data import RealCacheManager
@@ -111,7 +112,6 @@ class RealCacheTurnIntent(RealCacheManager):
         self.assertNotIn('Upstream', answers[2])
 
     def test_numeric_requests_return_values_checked_against_raw_records(self):
-        import re
         for case, (topic, variable, region_text, region, year) in self.NUMERIC.items():
             question = f'What is the reported {topic} for {region_text} during {year}? Keep the models separate.'
             with self.subTest(case=case):
@@ -134,6 +134,19 @@ class RealCacheTurnIntent(RealCacheManager):
                                         <= max(0.01, abs(shown_value) * 5e-4) for r in raw),
                                     f'{case}: {model} {scenario} {shown} not in raw records')
 
+
+    def test_exact_scenario_names_stay_exact(self):
+        manager, (answer,) = self.ask('Show baseline results, but only the exact scenario called Baseline.')
+        self.assertIn('exact scenario `Baseline` only', answer)
+        self.assertIn('`net-zero`', answer)
+        self.assertEqual(manager.last_route_decision['reason'], 'exact scenario named without a variable')
+        _, (answer,) = self.ask('Show results only for the exact scenario called Baseline_Z.')
+        self.assertIn('No loaded record has the scenario code `Baseline_Z`', answer)
+        _, (answer,) = self.ask('Show Emissions|CO2 for World in 2050, scenario Baseline.')
+        series = re.findall(r'^\*\*[^*]+? - ([^*]+)\*\*$', answer, re.M)
+        self.assertTrue(series, answer[:400])
+        self.assertEqual(set(series), {'Baseline'})
+        self.assertIn('45,595', answer)
 
 if __name__ == '__main__':
     unittest.main()

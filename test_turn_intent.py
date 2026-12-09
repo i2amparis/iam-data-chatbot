@@ -281,3 +281,40 @@ class ManagerValuesVersusAvailability(unittest.TestCase):
         _, (answer,) = self.ask('Which scenarios have Emissions|CO2 data for USA?')
         self.assertIn('CP_EI', answer)
         self.assertNotIn('4,000', answer)
+
+
+class ManagerExactScenario(unittest.TestCase):
+    """Commit 6: an exactly named scenario is never widened to its family."""
+
+    from test_natural_scientific_queries import ManagerRegressions as _Fixture
+    setUpClass = classmethod(_Fixture.setUpClass.__func__)
+    tearDownClass = classmethod(_Fixture.tearDownClass.__func__)
+    ask = _Fixture.ask
+
+    def test_exact_scenario_without_variable_asks_and_lists_studies(self):
+        manager, (answer,) = self.ask('Show baseline results, but only the exact scenario called Baseline.')
+        self.assertIn('exact scenario `Baseline` only', answer)
+        self.assertIn('`PR_Baseline`', answer.split('are not included')[0])
+        self.assertIn('`net-zero`', answer)
+        self.assertIn('`world-headed`', answer)
+        self.assertNotIn('45595', answer)
+        self.assertEqual(manager.last_route_decision['reason'], 'exact scenario named without a variable')
+
+    def test_unknown_exact_code_substitutes_nothing(self):
+        _, (answer,) = self.ask('Show results only for the exact scenario called Baseline_Z.')
+        self.assertIn('No loaded record has the scenario code `Baseline_Z`', answer)
+        self.assertNotIn('PR_Baseline', answer)
+
+    def test_exact_scenario_with_variable_shows_only_that_code(self):
+        _, (answer,) = self.ask('Show Emissions|CO2 for World in 2050, scenario Baseline, in the world-headed study.')
+        self.assertNotIn('PR_Baseline', answer)
+        self.assertIn('45,595', answer)
+
+    def test_family_wording_keeps_the_family(self):
+        _, (answer,) = self.ask('Show Emissions|CO2 for World in 2050 for all baseline scenarios '
+                                'in the world-headed study.')
+        self.assertIn('PR_Baseline', answer)
+
+    def test_called_code_excludes_sentence_punctuation(self):
+        intent = read('Only the exact scenario called Baseline.')
+        self.assertEqual(intent.scope['scenario'].value, 'Baseline')
