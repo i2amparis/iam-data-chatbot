@@ -76,7 +76,7 @@ UNIT_TEST_MODULES = [
 ]
 
 REAL_DATA_TEST_MODULES = ["test_golden_real_data.py", "test_identity_real_data.py",
-                          "test_natural_scientific_real_data.py"]
+                          "test_natural_scientific_real_data.py", "test_turn_intent_real_data.py"]
 
 
 @dataclass

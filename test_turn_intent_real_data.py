@@ -1,0 +1,66 @@
+"""Turn intent against the real results cache: full conversation replays.
+
+Each benchmark-shaped session is asked through the /query manager (LLM
+disabled) and the answers are checked against the raw records. A check
+against the local cache, not an upstream verification. Skipped without a
+cache or with IAM_SKIP_REAL_DATA_TESTS=1; run by quality_gate.py --real-data.
+"""
+import os
+import unittest
+
+from test_natural_scientific_real_data import RealCacheManager
+
+CONCEPT = ('Leave the {excluded} data aside. What does a missing observation mean in the {variable} series '
+           'for {region} in {year}? Explain the concept, not a value.')
+SESSIONS = {
+    # session: (turns before the concept, concept fields)
+    'C03': (['Report Emissions|CO2 for China in 2035 under baseline scenarios, with source units.',
+             'Now a separate question: wind capacity for Japan in 2040.',
+             'Keep the wind capacity topic for Japan from my previous question but change the requested year to 2035.'],
+            dict(excluded='Japan', variable='Emissions|CO2', region='China', year=2035), 'JPN'),
+    'C08': (['Report Emissions|CO2 for India in 2035 under baseline scenarios, with source units.',
+             'Now a separate question: nitrous oxide emissions for France in 2040.',
+             'Keep the nitrous oxide emissions topic for France from my previous question but change the requested '
+             'year to 2060.'],
+            dict(excluded='France', variable='Emissions|CO2', region='India', year=2035), 'FRA'),
+    'C12': (['Report GDP|MER for China in 2030 under baseline scenarios, with source units.',
+             'Now a separate question: carbon dioxide emissions for Brazil in 2035.',
+             'Keep the carbon dioxide emissions topic for Brazil from my previous question but change the requested '
+             'year to 2080.'],
+            dict(excluded='Brazil', variable='GDP|MER', region='China', year=2030), 'BRA'),
+    'C20': (['Report Emissions|CO2 for EU in 2045 under baseline scenarios, with source units.',
+             'Now a separate question: GDP at market exchange rates for Japan in 2050.',
+             'For the same GDP|MER topic and year 2050, switch the region from Japan to Brazil.'],
+            dict(excluded='Japan', variable='Emissions|CO2', region='EU', year=2045), 'JPN'),
+    'C24': (['Report Emissions|CO2 for Japan in 2040 under baseline scenarios, with source units.',
+             'Now a separate question: wind capacity for EU in 2045.',
+             'Keep the wind capacity topic for EU from my previous question but change the requested year to 2055.'],
+            dict(excluded='EU', variable='Emissions|CO2', region='Japan', year=2040), 'EU'),
+}
+
+
+@unittest.skipIf(os.getenv('IAM_SKIP_REAL_DATA_TESTS', '').strip() == '1', 'real data disabled')
+class RealCacheTurnIntent(RealCacheManager):
+    """Benchmark-shaped sessions, replayed whole and as fresh questions."""
+
+    def assert_explanation(self, manager, answer, excluded_code):
+        self.assertEqual(manager.last_route_decision['agent'], 'general_qa')
+        self.assertIn('### Missing observations', answer)
+        self.assertIn(f'`{excluded_code}`', answer.split('Left aside as requested:', 1)[1])
+        self.assertNotIn('| Year | Value', answer)
+        self.assertNotIn('Average across', answer)
+        self.assertNotIn('Latest successful numeric scope', answer)
+
+    def test_concept_turns_in_full_sessions_and_fresh(self):
+        for session, (turns, fields, code) in SESSIONS.items():
+            concept = CONCEPT.format(**fields)
+            with self.subTest(session=session, mode='session'):
+                manager, answers = self.ask(*turns, concept)
+                self.assert_explanation(manager, answers[-1], code)
+            with self.subTest(session=session, mode='fresh'):
+                manager, (answer,) = self.ask(concept)
+                self.assert_explanation(manager, answer, code)
+
+
+if __name__ == '__main__':
+    unittest.main()

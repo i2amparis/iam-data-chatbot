@@ -163,3 +163,59 @@ class ManagerShadow(unittest.TestCase):
             manager, without = self.ask(*queries)
         self.assertIsNone(manager.last_turn_intent)
         self.assertEqual(with_intent, without)
+
+
+class ManagerExplanations(unittest.TestCase):
+    """Commit 2: an explanation never returns numbers, wherever its wording sits."""
+
+    from test_natural_scientific_queries import ManagerRegressions as _Fixture
+    setUpClass = classmethod(_Fixture.setUpClass.__func__)
+    tearDownClass = classmethod(_Fixture.tearDownClass.__func__)
+    ask = _Fixture.ask
+
+    CONCEPT = ('Leave the USA data aside. What does a missing observation mean in the Emissions|CO2 series '
+               'for World in 2050? Explain the concept, not a value.')
+
+    def assert_no_numbers(self, answer):
+        self.assertNotIn('| Year | Value', answer)
+        self.assertNotRegex(answer, r'\b45595|\b42106|\b28518')
+
+    def test_concept_in_a_fresh_session(self):
+        manager, (answer,) = self.ask(self.CONCEPT)
+        self.assertIn('### Missing observations', answer)
+        self.assertIn('Left aside as requested: region `USA`', answer)
+        self.assertIn('no values were retrieved', answer)
+        self.assert_no_numbers(answer)
+        self.assertEqual(manager.last_route_decision['agent'], 'general_qa')
+
+    def test_concept_after_data_turns_uses_no_stale_selection(self):
+        manager, answers = self.ask(
+            'What are the Emissions|CO2 values for World in 2050 for model GCAM, scenario Baseline, in the net-zero study?',
+            self.CONCEPT,
+        )
+        self.assertIn('45595', answers[0])
+        self.assert_no_numbers(answers[1])
+        self.assertNotIn('Latest successful numeric scope', answers[1])
+
+    def test_open_concept_goes_to_general_qa_never_data(self):
+        for text in ('What does an emissions trajectory represent?',
+                     'For World in 2050, explain the meaning of Emissions|CO2 rather than retrieve data.'):
+            with self.subTest(text=text):
+                manager, (answer,) = self.ask(text)
+                self.assertEqual(manager.last_route_decision['agent'], 'general_qa')
+                self.assert_no_numbers(answer)
+
+    def test_numeric_questions_keep_their_answers(self):
+        from test_natural_scientific_queries import Q2
+        manager, (answer,) = self.ask(Q2)
+        self.assertIn('45595.44866', answer)
+
+    def test_existing_bounded_explanations_unchanged(self):
+        from unittest.mock import patch
+        queries = ('What are the Emissions|CO2 values for World in 2050 for model GCAM, scenario Baseline, in the '
+                   'net-zero study?', 'Why are some values missing?', 'What does GDP|MER mean?',
+                   'What does Emissions|CO2 mean?')
+        _, with_intent = self.ask(*queries)
+        with patch('manager.safe_interpret', return_value=None):
+            _, without = self.ask(*queries)
+        self.assertEqual(with_intent, without)

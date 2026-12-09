@@ -65,7 +65,7 @@ from scientific_intent import scientific_intent
 from scientific_binding import Binding, scientific_request, bind_scientific_resolved, binding_message
 from scientific_calculation import calculate_scientific, calculation_message, scientific_metadata
 from natural_scientific import NaturalScientific, natural_scientific
-from turn_intent import TurnCatalogue, TurnIntent, safe_interpret, turn_intent_scope
+from turn_intent import EXPLAIN, TurnCatalogue, TurnIntent, current_turn_intent, safe_interpret, turn_intent_scope
 from canonical_identity import (
     cache_identity,
     identity_index,
@@ -78,7 +78,7 @@ from canonical_identity import (
 from electricity_comparison import parse_electricity_comparison
 from contextual_variable import replacement_target, replacement_scope, selected_rows
 from contextual_year import parse_temporal_edit, temporal_scope, temporal_description
-from scientific_routing import scientific_question_kind, scientific_answer
+from scientific_routing import concept_kind, scientific_question_kind, scientific_answer
 from contextual_dimensions import (DimensionEdit, readout_kind, parse_dimension_edit, dimension_scope, filter_description)
 from temporal_discovery import (parse_temporal_request, catalogue_variable, hydrogen_production_variable, reported_values, choose_discrete_slice)
 from model_scenario_comparison import parse_model_scenario_comparison, select_comparable_records
@@ -376,6 +376,21 @@ def _is_scenario_assumptions_concept_question(query: str) -> bool:
         and re.search(r"\b(?:affect|change|influence|shape|impact)\b", text)
         and re.search(r"\b(?:iam|model|output|result|pathway)s?\b", text)
     )
+
+
+def _negative_emissions_value_answer(q_lower: str) -> str:
+    """Meaning of a negative value in a net-emissions series, or "" if not asked."""
+    if re.search(r"\bnegative\s+emissions?\b", q_lower) and re.search(
+        r"\b(?:value|number)\b[^?!.]*\bmean\b|\bmean\b[^?!.]*\b(?:value|number)\b",
+        q_lower,
+    ):
+        return (
+            "A negative value in a net-emissions series generally indicates net removal "
+            "of CO2 within that variable's accounting boundary. It does not mean all "
+            "emissions have stopped. Check the variable definition and study's sign "
+            "convention before interpreting a particular number."
+        )
+    return ""
 
 
 def _scenario_assumptions_concept_answer() -> str:
@@ -5801,6 +5816,90 @@ class MultiAgentManager:
         self._persist_last_entities(scope, response)
         return self._append_relevant_links(response, query, self.last_entities, "data_query")
 
+    _EXPLANATION_UNAVAILABLE = (
+        "I could not produce an explanation right now. No data was retrieved and no value was "
+        "substituted for the explanation you asked for. Please try again in a moment."
+    )
+
+    def _explanation_answer(self, intent: TurnIntent, history: Optional[List[Tuple[str, str]]] = None) -> str:
+        """A conceptual answer, never data.
+
+        The existing explanation answers are tried in their route order (with
+        their route reasons); a subject they do not cover goes to general_qa.
+        Data routes, which these turns used to reach, are not consulted.
+        """
+        text = intent.routed_text or intent.text
+        lower = text.strip().lower()
+        state = self._conversation()
+        self.last_links = []
+        state.response_scope_override = {}
+        named = {k: v.value for k, v in intent.scope.items() if v.source == "typed"}
+        # A turn that names its own series, excludes a selection or resets the
+        # conversation is not about the previous result.
+        own_subject = bool(named or intent.excluded or intent.carry == "reset")
+        notes = []
+        if intent.excluded:
+            notes.append("Left aside as requested: " + "; ".join(
+                f"{dim.replace('_code', '')} " + ", ".join(f"`{v}`" for v in values)
+                for dim, values in intent.excluded.items()) + ".")
+
+        def done(answer: str, reason: str, *, confidence: float = 1.0, source: str = "deterministic",
+                 clear_pending: bool = True) -> str:
+            if clear_pending:
+                self.clarification_context = None
+            self._record_route_decision("general_qa", confidence, source, reason)
+            return "\n\n".join([answer] + notes) if notes else answer
+
+        kind = scientific_question_kind(text) or concept_kind(intent.concept)
+        if kind:
+            answer = scientific_answer(
+                kind,
+                {} if own_subject else state.active_scope,
+                {} if own_subject else state.attempted_scope,
+            )
+            if named and kind == "missing":
+                subject = ", ".join(f"{k.replace('_code', '')} `{v}`" for k, v in named.items())
+                notes.insert(0, f"You named {subject}. This explanation is general; no values were "
+                                "retrieved for it.")
+            if answer:
+                return done(answer, "bounded scientific explanation", clear_pending=False)
+        for matches, answer_fn, reason in (
+            (_is_integrated_assessment_model_concept_question, _integrated_assessment_model_concept_answer,
+             "integrated-assessment-model concept definition"),
+            (_is_iam_vs_energy_system_question, _iam_vs_energy_system_answer, "model-class comparison"),
+            (_is_scenario_assumptions_concept_question, _scenario_assumptions_concept_answer,
+             "scenario-assumptions concept explanation"),
+        ):
+            if matches(text):
+                return done(answer_fn(), reason)
+        negative_emissions = _negative_emissions_value_answer(lower)
+        if negative_emissions:
+            return done(negative_emissions, "negative-emissions value explanation")
+        defined_terms = definition_terms(text)
+        if defined_terms:
+            return done(definition_answer(defined_terms), "glossary definition")
+        definition = self._variable_definition_answer(text)
+        if definition:
+            return done(definition, "variable definition")
+
+        reason = (
+            "conceptual climate explanation" if self._is_conceptual_climate_question(text)
+            else "conceptual explanation; values declined" if intent.no_values
+            else "conceptual explanation"
+        )
+        self.clarification_context = None
+        self._record_route_decision("general_qa", 0.96, "deterministic", reason)
+        agent = self.agents.get("general_qa")
+        try:
+            response = agent.handle(text, history) if agent else ""
+        except Exception as err:  # never fall back to a data answer here
+            self.logger.error("Explanation failed: %s", type(err).__name__)
+            response = ""
+        if not str(response or "").strip():
+            return self._EXPLANATION_UNAVAILABLE
+        response = "\n\n".join([str(response)] + notes) if notes else str(response)
+        return self._append_relevant_links(response, text, {}, "general_qa")
+
     def _natural_scientific_answer(self, natural: NaturalScientific) -> str:
         """Run natural-language scientific requests through the strict engine."""
         self.last_links = []
@@ -6264,22 +6363,15 @@ class MultiAgentManager:
             self._record_route_decision("general_qa", 1.0, "deterministic", "data source question")
             return data_source
 
-        if re.search(r"\bnegative\s+emissions?\b", q_lower) and re.search(
-            r"\b(?:value|number)\b[^?!.]*\bmean\b|\bmean\b[^?!.]*\b(?:value|number)\b",
-            q_lower,
-        ):
+        negative_emissions = _negative_emissions_value_answer(q_lower)
+        if negative_emissions:
             self.clarification_context = None
             self.last_links = []
             self._conversation().response_scope_override = {}
             self._record_route_decision(
                 "general_qa", 1.0, "deterministic", "negative-emissions value explanation",
             )
-            return (
-                "A negative value in a net-emissions series generally indicates net removal "
-                "of CO2 within that variable's accounting boundary. It does not mean all "
-                "emissions have stopped. Check the variable definition and study's sign "
-                "convention before interpreting a particular number."
-            )
+            return negative_emissions
 
         # Pure definition questions about a curated glossary term ("what does
         # net zero mean", "explain the NDC scenario", "difference between NDC
@@ -8748,6 +8840,13 @@ class MultiAgentManager:
         self.turn_counter = getattr(self, "turn_counter", 0) + 1
         self.current_turn = self.turn_counter
         consume_resolved_scope()  # drop any stale scope from a previous turn
+
+        # An explanation ("explain the concept, not a value"; "what does X
+        # represent?") is settled by the turn intent before any data route:
+        # it never returns numbers, wherever the phrase, years or places occur.
+        intent = current_turn_intent()
+        if intent is not None and intent.operation == EXPLAIN:
+            return self._explanation_answer(intent, history)
 
         # Exact availability precedes translation, intent splitting and classifier routing.
         availability = route_availability(self, query, history, model_allowed=is_presentable_model_label)

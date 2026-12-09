@@ -109,6 +109,17 @@ def missing_value_answer(active=None, attempted=None):
     return '\n\n'.join(sections)
 
 
+def concept_kind(subject):
+    """Bounded explanation for the subject of "what does <subject> mean", or None."""
+    subject = re.sub(r'\s+', ' ', str(subject or '')).strip()
+    if not subject:
+        return None
+    if re.search(r'\b(?:missing|absent|blank|empty)\s+(?:observations?|values?|data|cells?|entr(?:y|ies)|points?)\b'
+                 r'|\b(?:gaps?|blank\s+cells?)\b', subject, re.I):
+        return 'missing'
+    return scientific_question_kind(f'what does {subject} mean')
+
+
 def scientific_answer(kind, active=None, attempted=None):
     if kind == 'missing':
         return missing_value_answer(active, attempted)

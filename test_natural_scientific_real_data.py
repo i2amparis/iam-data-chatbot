@@ -20,9 +20,8 @@ def _raw_series(records, ws, model, scenario, variable, region, unit):
             == (ws, model, scenario, variable, region, unit)]
 
 
-@unittest.skipIf(os.getenv('IAM_SKIP_REAL_DATA_TESTS', '').strip() == '1', 'real data disabled')
-class RealCacheProductionQuestions(unittest.TestCase):
-    """The exact production questions against the real cache, checked against raw records."""
+class RealCacheManager(unittest.TestCase):
+    """Real results cache and an LLM-disabled /query manager (shared setup)."""
 
     @classmethod
     def setUpClass(cls):
@@ -57,6 +56,11 @@ class RealCacheProductionQuestions(unittest.TestCase):
     def one(self, *scope):
         (series,) = _raw_series(self.raw, *scope)
         return series
+
+
+@unittest.skipIf(os.getenv('IAM_SKIP_REAL_DATA_TESTS', '').strip() == '1', 'real data disabled')
+class RealCacheProductionQuestions(RealCacheManager):
+    """The exact production questions against the real cache, checked against raw records."""
 
     def test_q4_matches_the_raw_series(self):
         series = self.one('world-headed', 'gcam', 'Baseline', CO2, 'World', 'Mt CO2/yr')
