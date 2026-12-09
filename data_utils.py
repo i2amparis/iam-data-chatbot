@@ -67,6 +67,7 @@ def _scenario_is_family_label(scenario_match: str) -> bool:
     """
     return bool(scenario_match) and scenario_match in SCENARIO_FAMILY_PATTERNS
 from simple_plotter import simple_plot_query, simple_plot_query_with_entities
+from canonical_identity import ambiguous_display_label, model_source_choice_message, versions_compatible
 from model_aliases import (
     display_model_label,
     extract_model_hint,
@@ -267,6 +268,11 @@ def _workspace_choice_response(entries: list[dict]) -> str:
         f"{titles}{suffix}. Ask about one study to see its variables, scenarios, "
         "and direct data-explorer link."
     )
+
+
+def _model_source_choice_response(label: str, sources: list, entries: list[dict]) -> str:
+    titles = {str(entry.get("code")): str(entry.get("title") or entry.get("code")) for entry in entries}
+    return model_source_choice_message(label, sources, titles)
 
 
 # Set when a numeric answer was scoped to a default study chosen among several
@@ -3160,6 +3166,18 @@ def _data_query(
         ts_data = list(records_by_field(ts_data, "workspace_code").get(workspace_code, []))
         metadata = None
 
+    # One presentation label can stand for several source models ("GCAM" is
+    # net-zero GCAM/96558 and world-headed gcam/42088). Without a study, ask
+    # instead of silently choosing one source model or mixing them.
+    if forced_model and not workspace_code and (forced_variable or _looks_like_data_request(question)):
+        candidates = ts_data if not forced_variable else [
+            record for record in records_by_field(ts_data, "variable").get(forced_variable, [])
+            if not forced_region or regions_equivalent(record.get("region"), forced_region)
+        ]
+        label_sources = ambiguous_display_label(candidates, forced_model)
+        if label_sources:
+            return _model_source_choice_response(forced_model, label_sources, initial_workspace_entries)
+
     # Numeric records from different studies are not interchangeable.  When
     # several studies are loaded, do not group identically named
     # model/scenario series across them or pick whichever record came first.
@@ -3202,7 +3220,9 @@ def _data_query(
     ts_model_names = sorted(distinct_values(ts_data, "modelName"))
     if forced_model and forced_model not in ts_model_names:
         canonical_forced_model = match_model_name(forced_model, ts_model_names)
-        if canonical_forced_model:
+        # Never substitute another version: "GCAM-PR 7.0" must not become the
+        # "GCAM-PR 5.3" of the selected study (the request then has no data).
+        if canonical_forced_model and versions_compatible(forced_model, canonical_forced_model):
             forced_model = canonical_forced_model
     # Recognize an explicit "from <model>" clause the extractor missed (e.g.
     # "CO2 emissions for EU from E3ME"). Matching the isolated token avoids the
@@ -3212,7 +3232,7 @@ def _data_query(
         _from_model = re.search(r"\bfrom\s+([A-Za-z0-9][\w\-\.]*)\s*$", question, re.IGNORECASE)
         if _from_model:
             _resolved_from = match_model_name(_from_model.group(1).strip(), ts_model_names)
-            if _resolved_from:
+            if _resolved_from and versions_compatible(_from_model.group(1).strip(), _resolved_from):
                 forced_model = _resolved_from
 
     # Resolve exact user wording before deciding whether a numeric slice spans
@@ -5922,18 +5942,33 @@ def format_time_series_data(
         start_year,
         end_year,
     )
+    conflicting_cells: list[tuple[str, str, str]] = []
+
     def _value_for_year(records: list, year: str):
+        # One value per record (flat key first, as before). Distinct source
+        # series sharing a scenario/model/unit label must not be resolved by
+        # whichever record comes first: a disagreement leaves the cell empty.
+        found = []
         for record in records:
             if year in record and is_finite_numeric_value(record[year]):
-                return record[year]
+                found.append(record[year])
+                continue
             nested_years = record.get("years")
             if (
                 isinstance(nested_years, dict)
                 and year in nested_years
                 and is_finite_numeric_value(nested_years[year])
             ):
-                return nested_years[year]
-        return None
+                found.append(nested_years[year])
+        if not found:
+            return None
+        if any(value != found[0] for value in found[1:]):
+            first = records[0]
+            conflicting_cells.append((
+                display_model_label(first.get("modelName")), str(first.get("scenario") or ""), str(year),
+            ))
+            return None
+        return found[0]
 
     visible_groups = {}
     group_units = {}
@@ -6039,6 +6074,13 @@ def format_time_series_data(
         response += (
             "Note: excluded incompatible unit group(s) from this table: "
             f"{excluded}.\n\n"
+        )
+    if conflicting_cells:
+        shown = ", ".join(f"`{model} - {scenario}` {year}" for model, scenario, year in conflicting_cells[:6])
+        more = f" and {len(conflicting_cells) - 6} more" if len(conflicting_cells) > 6 else ""
+        response += (
+            "Note: some values are not shown because distinct source series share the same "
+            f"model, scenario and unit label but report different values: {shown}{more}.\n\n"
         )
     response += "Answer:\n"
     headline = _headline_summary(

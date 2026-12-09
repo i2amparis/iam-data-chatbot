@@ -398,6 +398,7 @@ def scenario_scope_tokens_in_query(query: str) -> set[str]:
     phrases and distinctive scenario codes are always safe to exclude.
     """
     safe_single_word = {"curpol", "bau", "nze", "ndc"}
+    query = without_study_references(query)
     tokens: set[str] = set()
     for phrases, _canonical in SCENARIO_ALIASES:
         for phrase in phrases:
@@ -866,8 +867,26 @@ def preferred_variable_from_query(query: str, available_variables: Iterable[str]
     return None
 
 
+_STUDY_REFERENCE = re.compile(
+    r"\b(?:study|workspace)(?:_code)?\s*[:=]?\s*[\"'`]?[a-z0-9]+(?:[-_][a-z0-9]+)+[\"'`]?(?![\w-])"
+    r"|(?<![\w-])[a-z0-9]+(?:[-_][a-z0-9]+)+\s+(?:study|workspace)\b",
+    re.IGNORECASE,
+)
+
+
+def without_study_references(query: str) -> str:
+    """Remove explicit study/workspace code references before scenario matching.
+
+    "the net-zero study" and "study net-zero" name a workspace code, not the
+    Net Zero scenario family. Only code-shaped tokens (with a hyphen or
+    underscore) next to the words study/workspace are removed, so ordinary
+    scenario wording ("under net zero", "net-zero scenarios") is unchanged.
+    """
+    return _STUDY_REFERENCE.sub(" ", str(query or ""))
+
+
 def canonical_scenario_from_query(query: str, available_scenarios: Iterable[str] | None = None) -> str | None:
-    q = str(query or "")
+    q = without_study_references(query)
     available = set(available_scenarios or [])
     for phrases, canonical in SCENARIO_ALIASES:
         if any(_contains_phrase(q, phrase) for phrase in phrases):
@@ -900,6 +919,7 @@ def canonical_scenario_family_from_query(query: str, available_scenarios: Iterab
     :func:`scenario_family_members`. Only returns a family that has at least one
     member in the loaded data."""
     available = set(available_scenarios or [])
+    query = without_study_references(query)
     for phrases, canonical in SCENARIO_ALIASES:
         if any(_contains_phrase(query, phrase) for phrase in phrases):
             if not available or canonical in available or scenario_family_members(canonical, available):

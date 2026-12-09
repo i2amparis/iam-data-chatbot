@@ -51,6 +51,7 @@ class Sprint4PureTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             for name in FILES:
+                (root/name).parent.mkdir(parents=True, exist_ok=True)
                 (root/name).write_text(name)
             before = source_fingerprint(root)
             self.assertTrue(before['complete'])

@@ -37,6 +37,7 @@ from utils_query import (
     resolve_natural_language_variable_ranked,
     format_region_label,
 )
+from canonical_identity import ambiguous_display_label, model_source_choice_message, versions_compatible
 from model_aliases import (
     display_model_label,
     is_presentable_model_label,
@@ -77,7 +78,8 @@ def _canonical_ts_model(model: str | None, ts_data) -> str | None:
     if model in ts_model_names:
         return model
     canonical = match_model_name(model, ts_model_names)
-    return canonical or model
+    # Never substitute another version of a versioned request.
+    return canonical if canonical and versions_compatible(model, canonical) else model
 
 
 def _is_capacity_additions_mismatch(question: str, variable: str | None) -> bool:
@@ -2411,6 +2413,10 @@ def simple_plot_query_with_entities(question: str, model_data: List[Dict], ts_da
             scenarios_list = family_members
             scenario = None
             comparison = "scenario"
+    # A display name covering several source models is never resolved to one silently.
+    ambiguous_sources = ambiguous_display_label(ts_data, entities.get('model')) if entities.get('model') else []
+    if ambiguous_sources:
+        return model_source_choice_message(str(entities.get('model')), ambiguous_sources)
     model = _canonical_ts_model(entities.get('model'), ts_data)
     start_year = entities.get('start_year')
     end_year = entities.get('end_year')
@@ -2991,6 +2997,9 @@ def simple_plot_query(question: str, model_data: List[Dict], ts_data: List[Dict]
     })
     if model_names:
         model_match = match_model_name(question, model_names)
+        ambiguous_sources = ambiguous_display_label(ts_data, model_match) if model_match else []
+        if ambiguous_sources:
+            return model_source_choice_message(model_match, ambiguous_sources)
         # Canonicalize to the timeseries record name (e.g. "GCAM" -> "gcam") so
         # the model filter below is not silently emptied.
         model_match = _canonical_ts_model(model_match, ts_data)

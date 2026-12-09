@@ -862,13 +862,26 @@ def _build_data_provenance(
         provenance.update(_provenance_display_fields(provenance))
         # Use the source model label even when a legacy presentation alias
         # exists, and distinguish finite records from all matching records.
+        resolution = availability.get("model_resolution") or {}
+        source_model_rows = []
+        if resolution:
+            provenance["model_resolution"] = dict(resolution)
+            if resolution.get("status") == "resolved" and resolution.get("method") != "exact_source_label":
+                ids = ", ".join(resolution.get("source_model_ids") or []) or "unknown"
+                source_model_rows = [{
+                    "label": "Source model",
+                    "value": f"{resolution['source_model_name']} (modelId {ids}; {resolution['method']})",
+                }]
         provenance["display_rows"] = [
             {"label": "Workspace", "value": availability["filters"]["workspace_code"]},
             *([{"label": "Model", "value": availability["filters"]["model"]}] if "model" in availability["filters"] else []),
+            *source_model_rows,
             {"label": "Finite records", "value": str(availability["finite_rows"])},
             *[row for row in provenance["display_rows"] if row["label"] != "Model"],
         ]
         return provenance
+    if agent in {"scientific_calculation", "scientific_pending"}:
+        return _scientific_provenance(resources, route)
     if agent not in {"data_query", "data_plotting"}:
         return {}
 
@@ -1029,6 +1042,54 @@ def _build_data_provenance(
         shown_filters["model"] = display_model_label(shown_filters["model"])
     provenance["selected_filters"] = shown_filters
     provenance.update(_provenance_display_fields(provenance))
+    return provenance
+
+
+def _scientific_provenance(resources: Dict[str, Any], route: Dict[str, Any]) -> Dict[str, Any]:
+    """Provenance of a scientific turn, from the route's structured record only.
+
+    ``selected_filters`` holds the requested labels; the raw source series is
+    reported separately. Nothing here claims independent source verification.
+    """
+    scientific = route.get("scientific") or {}
+    requested = scientific.get("requested_scope") or {}
+    if not requested:
+        return {}
+    identity = scientific.get("resolved_source_identity")
+    start, end = requested.get("start_year"), requested.get("end_year")
+    selected = {
+        "workspace_code": requested.get("workspace_code"), "model": requested.get("modelName"),
+        "scenario": requested.get("scenario"), "variable": requested.get("variable"),
+        "region": requested.get("region"), "unit": requested.get("unit"),
+        "years": str(start) if start == end else f"{start}–{end}",
+    }
+    bound = scientific.get("binding_status") == "bound"
+    provenance = {
+        "cache_timestamp": _latest_cache_timestamp(resources),
+        "matched_record_count": 1 if bound else 0,
+        "selected_filters": {k: v for k, v in selected.items() if v not in (None, "")},
+        "resolved_source_identity": identity,
+        "binding_status": scientific.get("binding_status"),
+        "calculation_status": scientific.get("calculation_status"),
+        "cache_identity": scientific.get("cache_identity"),
+        **scientific.get("provenance", {}),
+        "route": {"agent": route.get("agent"), "confidence": route.get("confidence", 0.0), "source": route.get("source", "")},
+    }
+    rows = [{"label": label, "value": str(selected[key])}
+            for key, label in (("workspace_code", "Workspace"), ("model", "Model"), ("scenario", "Scenario"),
+                               ("variable", "Variable"), ("region", "Region"), ("unit", "Unit"), ("years", "Years"))
+            if selected.get(key) not in (None, "")]
+    if identity:
+        rows.append({"label": "Source series", "value": (
+            f"{identity['modelName']} (modelId {identity.get('modelId') or 'unknown'}), "
+            f"resultId {identity.get('resultId') or 'unknown'}, unit {identity['unit']}")})
+    rows += [
+        {"label": "Binding", "value": str(scientific.get("binding_status"))},
+        {"label": "Calculation", "value": str(scientific.get("calculation_status"))},
+        {"label": "Cache timestamp", "value": str(provenance["cache_timestamp"])},
+    ]
+    provenance["display_title"] = "Data provenance"
+    provenance["display_rows"] = rows
     return provenance
 
 
@@ -2105,7 +2166,11 @@ def status_check(_auth: None = Depends(require_api_key)):
         "link_catalog_count": len(_cached_resources.get('link_catalog', [])) if _cached_resources else 0,
         "metadata": metadata_summary,
     }
-    
+    source_identity = _cached_resources.get('source_identity') if _cached_resources else None
+    if source_identity is not None:
+        # Counted by source model (name + modelId), not by display label.
+        cache_status["source_identity"] = source_identity.summary()
+
     return {
         "initialization": {
             "status": _initialization_status,

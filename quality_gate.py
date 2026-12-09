@@ -52,9 +52,28 @@ UNIT_TEST_MODULES = [
     "test_phase0_sprint3e_fix.py",
     "test_phase0_sprint4.py",
     "test_phase2_discovery.py",
+    "test_canonical_identity.py",
+    "test_identity_integrity.py",
+    # Scientific binding/calculation/intent and availability suites existed but
+    # were not gated; all are hermetic (fixtures only, no cache or network).
+    "test_scientific_intent.py",
+    "test_scientific_intent_routing.py",
+    "test_scientific_binding.py",
+    "test_scientific_binding_routing.py",
+    "test_scientific_calculation.py",
+    "test_scientific_scope_corrections.py",
+    "test_model_availability.py",
+    "test_model_availability_manager.py",
+    "test_restricted_availability.py",
+    "test_restricted_availability_manager.py",
+    "test_explicit_entity_availability.py",
+    "test_explicit_entity_availability_manager.py",
+    "test_qwen_audit_fixes.py",
+    "test_workflow_report_regressions.py",
+    "test_review_acceptance.py",
 ]
 
-REAL_DATA_TEST_MODULES = ["test_golden_real_data.py"]
+REAL_DATA_TEST_MODULES = ["test_golden_real_data.py", "test_identity_real_data.py"]
 
 
 @dataclass

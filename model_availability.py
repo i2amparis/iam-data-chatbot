@@ -10,6 +10,8 @@ import math
 import re
 import unicodedata
 
+from canonical_identity import identity_index, resolve_model
+
 TARGETS = {p: p[:-1] for p in ('variables', 'regions', 'scenarios', 'years')}
 SOURCE = 'Python runtime loaded timeseries records'
 AGENT = 'model_availability'
@@ -120,7 +122,8 @@ def entity_scope(text):
     return EntityScope(workspace, dimension, value)
 
 
-def project_entity(scope, rows):
+def project_entity(scope, rows, *, model_resolved=False):
+    """``model_resolved``: rows are exactly the resolved source model's rows."""
     if scope.dimension == 'year' and not _YEAR.fullmatch(scope.value):
         return Projection('invalid_filter')
     if not isinstance(rows, list) or not rows:
@@ -137,7 +140,7 @@ def project_entity(scope, rows):
         if scope.dimension != 'year':
             if not _label(row.get(column)):
                 return Projection('invalid_row')
-            if row[column] != scope.value:
+            if row[column] != scope.value and not (model_resolved and column == 'modelName'):
                 continue
         if not all(_label(row.get(k)) for k in ('modelName', 'variable', 'region', 'scenario', 'unit')):
             return Projection('invalid_row')
@@ -193,7 +196,8 @@ def _year_map(row):
     return values
 
 
-def project(scope, rows):
+def project(scope, rows, *, model_resolved=False):
+    """``model_resolved``: rows are exactly the resolved source model's rows."""
     if not isinstance(rows, list) or not rows:
         return Projection('source_unavailable')
     workspace_seen = False
@@ -205,7 +209,7 @@ def project(scope, rows):
         if row.get('workspace_code') != scope.workspace:
             continue
         workspace_seen = True
-        if row.get('modelName') != scope.model:
+        if row.get('modelName') != scope.model and not model_resolved:
             continue
         if not all(_label(row.get(k)) for k in ('variable', 'region', 'scenario', 'unit')):
             return Projection('invalid_row')
@@ -227,12 +231,29 @@ def project(scope, rows):
         if not finite:
             continue
         finite_rows += 1
-        values.update(finite if scope.target == 'year' else [row['modelName' if scope.target == 'model' else scope.target]])
+        values.update(finite if scope.target == 'year' else [
+            (scope.model if model_resolved else row['modelName']) if scope.target == 'model' else row[scope.target]])
         if len(values) > 500:
             return Projection('option_limit')
     if not workspace_seen:
         return Projection('unknown_workspace')
     return Projection('ok' if values else 'no_data', tuple(sorted(values)), matched, finite_rows)
+
+
+def _resolution_note(resolution):
+    if resolution.status == 'resolved':
+        if resolution.method == 'exact_source_label':
+            return ''
+        ids = ', '.join(resolution.model_ids) or 'unknown'
+        return (f'\n\nModel label {resolution.requested} was matched to source model {resolution.model_name} '
+                f'(modelId {ids}) by {resolution.method}; no other model or version was included.')
+    if resolution.status in ('unverified_mapping', 'ambiguous_model', 'model_id_conflict'):
+        names = ', '.join(c['source_model_name'] for c in resolution.candidates) or str(resolution.model_name)
+        return (f'\n\nModel label {resolution.requested} does not resolve to one verified source model in workspace '
+                f'{resolution.workspace_code} (source models not used: {names}).')
+    if resolution.status == 'unknown_model':
+        return f'\n\nNo source model labelled {resolution.requested} exists in workspace {resolution.workspace_code}.'
+    return ''
 
 
 def _digest(text):
@@ -257,11 +278,15 @@ def prior_scope(route, history, turn, target):
     return Scope(scope.workspace, scope.model, target)
 
 
+_FAIL_CLOSED = frozenset({'ambiguous_model', 'model_id_conflict'})
+
+
 def route_availability(manager, query, history, *, model_allowed):
     explicit = entity_scope(query) or restricted_scope(query) or explicit_scope(query)
     target = followup_target(query)
     if explicit is None and target is None:
         return None
+    resolution = index = None
     scope = explicit or prior_scope(getattr(manager, 'last_route_decision', {}), history, manager.current_turn, target)
     if scope is None:
         result = Projection('unresolved_scope')
@@ -274,7 +299,27 @@ def route_availability(manager, query, history, *, model_allowed):
         answer = 'I cannot verify a presentable exact model label. No wider scope was tried.'
         scope = None
     else:
-        result = (project_entity if isinstance(scope, EntityScope) else project)(scope, manager.shared_resources.get('ts'))
+        rows = manager.shared_resources.get('ts')
+        resolved = False
+        model_label = scope.value if isinstance(scope, EntityScope) and scope.dimension == 'model' else (
+            None if isinstance(scope, EntityScope) else scope.model)
+        index = identity_index(manager.shared_resources) if model_label is not None and isinstance(rows, list) and rows else None
+        if index is not None:
+            # The same raw-identity resolution as scientific binding: exact,
+            # case-only or curated/explicit mappings within this workspace only.
+            resolution = resolve_model(index, scope.workspace, model_label)
+            if resolution.status == 'resolved':
+                # Exactly the resolved source model's rows; never the full set.
+                rows = [series.record for series in index.rows(scope.workspace, resolution.model_name)]
+                resolved = True
+        if resolution is not None and resolution.status in _FAIL_CLOSED:
+            # One raw label covering several source models (several modelIds, or
+            # several case variants) is never projected from the unresolved rows.
+            # unknown_model / unverified_mapping still project: the exact raw-name
+            # filter in project() cannot match any row, so they answer no_data.
+            result = Projection(resolution.status)
+        else:
+            result = (project_entity if isinstance(scope, EntityScope) else project)(scope, rows, model_resolved=resolved)
         where = scope.describe()
         if result.status == 'ok' and isinstance(scope, EntityScope):
             answer = f'Found {result.finite_rows} series rows with finite observations for {where}.'
@@ -284,6 +329,8 @@ def route_availability(manager, query, history, *, model_allowed):
             answer = f'No finite {scope.target} availability was found in the loaded rows for {where}. No wider scope was tried.'
         else:
             answer = f'Exact availability could not be established ({result.status}) for {where}. No wider scope was tried.'
+        if resolution is not None:
+            answer += _resolution_note(resolution)
         answer += '\n\nSource: ' + SOURCE + '; across source units. Source completeness and snapshot equivalence are not independently verified.'
     # Do not mutate active numeric selections or turn projected options into filters.
     # An explicit availability turn supersedes a pending clarification.
@@ -299,5 +346,8 @@ def route_availability(manager, query, history, *, model_allowed):
         'source': SOURCE, 'turn': manager.current_turn, 'explicit': explicit is not None,
         'answer_sha256': _digest(answer), 'source_completeness_verified': False,
         'snapshot_equivalence_verified': False,
+        'model_resolution': resolution.as_dict() if resolution is not None else None,
+        'source_model': (index.model_identity(scope.workspace, resolution.model_name).as_dict()
+                         if resolution is not None and resolution.status == 'resolved' else None),
     }
     return answer

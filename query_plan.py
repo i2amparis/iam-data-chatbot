@@ -23,6 +23,12 @@ _WORDS = {
 }
 
 
+_QUALIFIED_DIMENSION = re.compile(
+    r"\b(?:for|from|of|by|under|with|in|using)\s+(?:the\s+)?"
+    r"(?:model|scenario|pathway|region|country|variable|indicator)\s+(?!(?:and|or)\b)[^\s?!,;]+"
+)
+
+
 def _contains_word(text: str, words: Iterable[str]) -> bool:
     return any(re.search(r"\b" + re.escape(word) + r"\b", text) for word in words)
 
@@ -151,12 +157,18 @@ def build_query_plan(
         ))
     )
     availability_language = availability_language or explicit_discovery
+    # A dimension word that only qualifies a named value ("from model GCAM",
+    # "under scenario NZE") is a filter, not a requested output list.
+    unqualified = _QUALIFIED_DIMENSION.sub(" ", lower)
     mentioned_dimensions = tuple(
-        key for key, words in _WORDS.items() if _contains_word(lower, words)
+        key for key, words in _WORDS.items() if _contains_word(unqualified, words)
     )
+    # The projected list ends at its verb or at the first filter clause:
+    # "which scenarios have CO2 data ... from model GCAM" projects scenarios only.
     projection = re.search(
         r"\b(?:which|what|list|show)\s+(.{0,80}?)"
-        r"(?=\s+(?:are|is|do|does|can|report|reports|provide|provides|cover|covers)\b|[?.!]|$)",
+        r"(?=\s+(?:are|is|do|does|can|report|reports|provide|provides|cover|covers|"
+        r"have|has|had|with|for|from|in|under|across|within)\b|[?.!]|$)",
         lower,
     )
     projected_dimensions = tuple(
