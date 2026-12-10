@@ -256,11 +256,11 @@ class SourceDigestCoverage(unittest.TestCase):
             'runtime_build.py', 'year_filters.py', 'main.py', 'record_cache.py'))
         for name in ('canonical_identity.py', 'record_labels.py', 'runtime_context.py', 'scientific_binding.py',
                      'scientific_calculation.py', 'scientific_intent.py', 'model_availability.py',
-                     'natural_scientific.py', 'turn_intent.py', 'answer_fulfilment.py',
+                     'natural_scientific.py', 'turn_intent.py', 'answer_fulfilment.py', 'exclusion_guard.py',
                      'config/model_identity_map.json'):
             self.assertIn(name, rb.FILES)
             self.assertNotIn(name, rb.LEGACY_V1_FILES)
-        self.assertEqual(rb.source_fingerprint(Path(rb.__file__).parent)['manifest_version'], 6)
+        self.assertEqual(rb.source_fingerprint(Path(rb.__file__).parent)['manifest_version'], 7)
         self.assertTrue(rb.source_fingerprint(Path(rb.__file__).parent)['complete'])
         self.assertEqual(rb.discovery_source_fingerprint(Path(rb.__file__).parent)['manifest_version'], 2)
 

@@ -250,7 +250,9 @@ class ManagerExclusionsAndReset(unittest.TestCase):
         manager, (answer,) = self.ask('Leave the USA data aside and show Emissions|CO2 for World in 2050 '
                                       'in the net-zero study.')
         self.assertEqual(self.region(manager), 'World')
-        self.assertNotIn('USA', answer)
+        data, _, note = answer.partition('Left aside as requested')
+        self.assertNotIn('USA', data)
+        self.assertIn('region `USA`', note)
 
     def test_legitimate_follow_up_still_inherits(self):
         manager, answers = self.ask(self.FIRST, 'And in 2030?')
@@ -347,8 +349,8 @@ class ScenarioCodeCase(unittest.TestCase):
 
 
 class ManagerModelExclusion(unittest.TestCase):
-    """An excluded model family is never selected, even when the data path
-    cannot filter it out."""
+    """An excluded model family is never selected; a follow-up that only
+    leaves a model aside names the other models and retrieves nothing."""
 
     from test_natural_scientific_queries import ManagerRegressions as _Fixture
     setUpClass = classmethod(_Fixture.setUpClass.__func__)
@@ -370,7 +372,8 @@ class ManagerModelExclusion(unittest.TestCase):
         manager, (_, answer) = self.ask(self.FIRST, 'Ignore GCAM and show Emissions|CO2 for World in 2050 '
                                                     'for model MUSE in the world-headed study.')
         self.assertNotEqual(manager.last_route_decision['reason'], 'model exclusion needs a named model')
-        self.assertNotIn('Left aside as requested', answer)
+        # The enforced exclusion is stated with the values.
+        self.assertIn('Left aside as requested: model `GCAM`', answer)
         self.assertIn('29,678', answer)
 
     def test_remaining_models_exclude_the_whole_family(self):

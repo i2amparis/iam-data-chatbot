@@ -726,7 +726,7 @@ def _build_query_trace(
     no_data = bool(unmatched_region) or _is_no_data_answer(text, has_plot=has_plot)
     if availability is not None:
         no_data = availability.get("status") == "no_data"
-    resources = getattr(manager, "shared_resources", {}) or {}
+    resources = _manager_resources(manager)
     runtime_models = [] if availability is not None else _runtime_model_scope_override(resources, entities)
     count_scope = dict(entities)
     if unmatched_region:
@@ -827,6 +827,12 @@ def _answer_scope_from_text(answer: str) -> Dict[str, Any]:
         scope["unit"] = unit_line.group("unit").strip()
 
     return scope
+
+
+def _manager_resources(manager: Any) -> Any:
+    """The records this turn answered from: without excluded records when the
+    question left some out (see exclusion_guard)."""
+    return getattr(manager, "response_resources", None) or getattr(manager, "shared_resources", {}) or {}
 
 
 def _build_data_provenance(
@@ -1422,7 +1428,7 @@ def _suggested_next_questions(
     # scenario that has no records in the user's current study.
     workspace_code = str(entities.get("workspace_code") or "").strip()
     if workspace_code:
-        records = (getattr(manager, "shared_resources", {}) or {}).get("ts") or []
+        records = _manager_resources(manager).get("ts") or []
         available_scenarios = list(cached_on_records(
             records, "scenarios_by_workspace", _build_scenarios_by_workspace,
         ).get(workspace_code, []))
@@ -1975,7 +1981,7 @@ def _process_session_query(req: QueryRequest, deadline: float) -> QueryResponse:
         clarification = _manager_clarification_payload(manager)
         route = dict(getattr(manager, "last_route_decision", {}) or {})
         data_provenance = _build_data_provenance(
-            getattr(manager, "shared_resources", {}) or {},
+            _manager_resources(manager),
             entities,
             answer_text,
             route,

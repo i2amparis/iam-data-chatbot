@@ -1040,6 +1040,9 @@ def unknown_named_region(
             if pl in {"world", "global"}:
                 found_known_region = True
             continue
+        if re.search(r"\b(?:study|studies|workspace|workspaces)$", pl):
+            # "in the world-headed study" names a study, not a place.
+            continue
         if any(pl == region.casefold() for region in regions):
             found_known_region = True
             continue

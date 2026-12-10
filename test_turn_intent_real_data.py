@@ -77,7 +77,7 @@ class RealCacheTurnIntent(RealCacheManager):
                                     'Ignore France and show Emissions|CO2 for India in 2035.')
         self.assertTrue(answers[1].startswith('### Emissions|CO2 in EU'))
         self.assertTrue(answers[2].startswith('### Emissions|CO2 in IND'))
-        self.assertNotIn('FRA', answers[2])
+        self.assertNotIn('FRA', answers[2].partition('Left aside as requested')[0])
         manager, answers = self.ask('Show Emissions|CO2 for Japan in 2035.', 'Leave Japan aside. What about 2040?')
         self.assertNotEqual(manager.response_entities().get('region'), 'JPN')
 

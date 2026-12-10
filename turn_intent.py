@@ -100,6 +100,8 @@ class TurnIntent:
     unresolved: tuple[str, ...] = ()
     ambiguities: tuple[str, ...] = ()
     evidence: tuple[str, ...] = ()
+    # Exclusion phrases that could not be matched to exactly one label.
+    unresolved_exclusions: tuple[str, ...] = ()
 
     def typed(self, dimension: str) -> ScopeValue | None:
         value = self.scope.get(dimension)
@@ -175,20 +177,39 @@ _GROUPING_OTHER = re.compile(
     re.IGNORECASE,
 )
 
-_EXCLUSION = (
-    re.compile(
-        r"\b(?:leave|set|put)\s+(?P<x>[^.,;:?!]{1,60}?)\s+(?:aside|to\s+one\s+side)\b"
-        r"(?:\s*(?:,|and|then)\s*)?", re.IGNORECASE),
-    re.compile(
-        r"\b(?:ignore|exclude|excluding|except(?:\s+for)?|other\s+than|apart\s+from|not\s+including|disregard)\s+"
-        r"(?P<x>[^.,;:?!]{1,60}?)(?=\s+(?:and|but|then|so|while|to)\b|\s*[.,;:?!]|$)"
-        r"(?:\s*(?:,|and|but|then)\s*)?", re.IGNORECASE),
-)
+# Explicit exclusions. Each trigger is followed by the excluded label, read
+# from the START of the following words only (never a label found further on).
+_SET_ASIDE = re.compile(
+    r"\b(?:leave|leaving|set|setting|put|putting)\s+(?P<x>(?:[^.,;:?!]|(?<=\d)\.(?=\d)){1,60}?)\s+(?:aside|to\s+(?:one|the)\s+side)\b"
+    r"(?:\s*(?:,|and|then)\s*)?", re.IGNORECASE)
+_EXCLUSION_TRIGGER = re.compile(
+    r"\b(?P<trigger>(?:do\s+not|don'?t|please\s+do\s+not)\s+(?:include|use|count|consider)"
+    r"(?:\s+(?:any\s+)?(?:data|results|values|numbers|records)\s+(?:for|from|of))?"
+    r"|(?:leave|leaving)\s+out|(?:set|setting|put|putting|leave|leaving|lay|laying)\s+aside"
+    r"|excluding|exclude|excludes|except(?:\s+for)?|other\s+than|apart\s+from"
+    r"|not\s+including|ignoring|ignore|disregarding|disregard|omitting|omit|without"
+    r"|(?:but|and)\s+not(?:\s+(?:for|from|in))?)\s+(?P<x>(?:[^.,;:?!]|(?<=\d)\.(?=\d)){1,90})",
+    re.IGNORECASE)
+# Weak triggers: their phrase is often not a label ("without retrieving data",
+# "but not as a percentage"); an unmatched phrase is simply not an exclusion.
+_WEAK_TRIGGER = re.compile(r"^(?:without|(?:but|and)\s+not\b)", re.IGNORECASE)
+_EXCLUSION_LEAD = re.compile(
+    r"^(?:(?:the|any|all|my|our|those|these|data|results?|values?|numbers?|records?|figures?)\s+"
+    r"|(?:for|from|of|in)\s+(?=the\b|[A-Z0-9]))+", re.IGNORECASE)
+_DIMENSION_WORDS = {
+    "model": "model", "models": "model", "region": "region", "regions": "region", "country": "region",
+    "countries": "region", "scenario": "scenario", "scenarios": "scenario", "study": "workspace_code",
+    "studies": "workspace_code", "workspace": "workspace_code", "variable": "variable", "variables": "variable",
+}
+_TRAILING_NOISE = re.compile(
+    r"^\s+(?:data|results?|values?|numbers?|series|figures?|models?|regions?|scenarios?|study|studies|"
+    r"variables?|famil(?:y|ies)|versions?|runs?)\b", re.IGNORECASE)
 _EXCLUSION_NOISE = re.compile(
     r"^(?:the|any|all|my|our)\s+|\s+(?:data|results?|numbers?|values?|series|topic|question|figures?|scenario|"
     r"model|region|study)$", re.IGNORECASE)
 _PRONOUN = re.compile(r"^(?:it|that|this|those|these|them|everything\s+else|the\s+previous\s+\w+|"
-                      r"previous\s+\w+|earlier\s+\w+)$", re.IGNORECASE)
+                      r"previous\s+\w+|earlier\s+\w+|"
+                      r"(?:that|this|the\s+last|my\s+last)\s+(?:question|topic|one|request|answer))$", re.IGNORECASE)
 
 # Explanation wording. Position in the sentence and named years, models or
 # regions do not matter: these phrases say what kind of answer is wanted.
@@ -239,6 +260,7 @@ def _strip_spans(text: str, spans: list[tuple[int, int]]) -> str:
     out, last = [], 0
     for start, end in sorted(spans):
         if start < last:
+            last = max(last, end)
             continue
         out.append(text[last:start])
         last = end
@@ -246,6 +268,7 @@ def _strip_spans(text: str, spans: list[tuple[int, int]]) -> str:
     cleaned = re.sub(r"\s{2,}", " ", " ".join(part.strip() for part in out if part.strip()))
     cleaned = re.sub(r"\s+([,.;:?!])", r"\1", cleaned)
     cleaned = re.sub(r"^[\s,.;:\-–—]+", "", cleaned)
+    cleaned = re.sub(r"^(?:and|then)\s+", "", cleaned, flags=re.IGNORECASE)
     if cleaned:
         cleaned = cleaned[0].upper() + cleaned[1:]
     return cleaned.strip()
@@ -285,6 +308,127 @@ def _resolve_entity(phrase: str, catalogue: TurnCatalogue) -> tuple[str, str] | 
         return ("region", region)
     found = same(catalogue.regions)
     return ("region", found) if found else None
+
+
+_PREFIX_LIMIT = 6
+_REGION_NAME_LIMIT = 4
+
+
+def _exact_label_matches(candidate: str, catalogue: TurnCatalogue, hint: str | None) -> list[tuple[str, str]]:
+    """(dimension, label) whose catalogue label equals ``candidate`` (case-insensitive)."""
+    low = candidate.casefold()
+
+    def same(labels) -> str | None:
+        matches = sorted((label for label in labels if label.casefold() == low), key=lambda l: (l != candidate, l))
+        return matches[0] if matches else None
+
+    found = []
+    for dimension, labels in (("workspace_code", catalogue.workspaces), ("model", catalogue.models),
+                              ("variable", catalogue.variables), ("region", catalogue.regions)):
+        label = same(labels)
+        if label:
+            found.append((dimension, label))
+    # A scenario code typed verbatim, or a scenario family label in any case.
+    family = _FAMILY_KEYS.get(low)
+    if family is not None and family in catalogue.scenarios:
+        found.append(("scenario", family))
+    elif candidate in catalogue.scenarios:
+        found.append(("scenario", candidate))
+    if hint:
+        hinted = [item for item in found if item[0] == hint]
+        return hinted or ([] if found else [])
+    return found
+
+
+def resolve_excluded_label(words: str, catalogue: TurnCatalogue, hint: str | None = None):
+    """The label an exclusion names at the START of ``words``.
+
+    Returns ``(dimension, label, end)`` where ``end`` is the character offset
+    in ``words`` up to which the label (and a trailing "data"/"model" word)
+    extends, ``("ambiguous", text, end)`` when the label names several
+    dimensions, or None. Labels further on in ``words`` are never used: in
+    "other than GCAM report X for World", World is not what was excluded.
+    """
+    from model_aliases import model_family_key, resolve_model_family_members
+    from utils_query import extract_region_from_query
+
+    lead = _EXCLUSION_LEAD.match(words)
+    offset = lead.end() if lead else 0
+    rest = words[offset:]
+    dim_word = re.match(r"(\w+)\s+", rest)
+    if dim_word and dim_word.group(1).casefold() in _DIMENSION_WORDS:
+        hint = hint or _DIMENSION_WORDS[dim_word.group(1).casefold()]
+        offset += dim_word.end()
+        rest = words[offset:]
+    tokens = list(re.finditer(r"\S+", rest))
+    if not tokens:
+        return None
+
+    def candidate(n: int) -> tuple[str, int]:
+        end = tokens[n - 1].end()
+        raw = rest[:end]
+        trimmed = raw.rstrip(".,;:?!\"'`")
+        return trimmed.strip(" \"'`"), end - (len(raw) - len(trimmed))
+
+    def finish(dimension: str, label: str, end: int):
+        tail = _TRAILING_NOISE.match(rest[end:])
+        if tail:
+            word = tail.group(0).strip().casefold()
+            if word in _DIMENSION_WORDS and hint and _DIMENSION_WORDS[word] != dimension:
+                return None
+            end += tail.end()
+        return (dimension, label, offset + end)
+
+    # 1. The longest exact catalogue label ("GCAM 7.0" before "GCAM").
+    best = None
+    for n in range(1, min(_PREFIX_LIMIT, len(tokens)) + 1):
+        text, end = candidate(n)
+        found = _exact_label_matches(text, catalogue, hint)
+        if found:
+            best = (found, end, text)
+    if best is not None:
+        found, end, text = best
+        dimensions = {dimension for dimension, _ in found}
+        if len(dimensions) > 1:
+            return ("ambiguous", text, offset + end)
+        return finish(found[0][0], found[0][1], end)
+
+    # 2. A model family named by its base ("REMIND" for REMIND-MFA versions).
+    if hint in (None, "model"):
+        for n in (2, 1):
+            if n > len(tokens):
+                continue
+            text, end = candidate(n)
+            members = resolve_model_family_members(text, sorted(catalogue.models)) or []
+            key = model_family_key(text)
+            if key and members and all(model_family_key(m) == key for m in members):
+                return finish("model", text, end)
+
+    # 3. A region name, the shortest that starts at the first word ("United States").
+    if hint in (None, "region"):
+        regions = list(catalogue.regions)
+        for n in range(1, min(_REGION_NAME_LIMIT, len(tokens)) + 1):
+            text, end = candidate(n)
+            try:
+                region = extract_region_from_query(text, catalogue.region_dict, regions)
+                without_first = extract_region_from_query(
+                    rest[tokens[1].start():end] if n > 1 else "", catalogue.region_dict, regions)
+            except Exception:  # region definitions unavailable in a light test context
+                region, without_first = "", ""
+            if region and without_first != region:
+                return finish("region", region, end)
+    return None
+
+
+def _looks_like_a_name(words: str) -> bool:
+    """A phrase that probably names something (capitalised or coded), not prose."""
+    first = re.sub(_EXCLUSION_LEAD, "", words.strip()).split()
+    if not first:
+        return False
+    token = first[0].strip("\"'`")
+    if token.casefold() in {"it", "that", "this", "those", "these", "them", "everything", "anything", "i", "a", "an"}:
+        return False
+    return bool(re.search(r"[A-Z0-9|_]", token))
 
 
 def _definitional_subject(text: str) -> str | None:
@@ -328,27 +472,107 @@ def interpret_turn(
             evidence.append("reset")
             break
 
-    # Explicit exclusions ("Leave the Japan data aside", "ignore France").
+    # Explicit exclusions ("Leave the Japan data aside", "models other than
+    # GCAM", "ignore France"): the excluded label is read from the words right
+    # after the trigger, never from elsewhere in the question.
     excluded: dict[str, list[str]] = {}
-    for pattern in _EXCLUSION:
-        for match in pattern.finditer(original):
-            if any(match.start() < e and s < match.end() for s, e in remove):
-                continue
-            phrase = match.group("x")
-            if _PRONOUN.match(phrase.strip()):
-                carry = "reset"
-                remove.append(match.span())
-                evidence.append("exclusion:previous")
-                continue
-            resolved = _resolve_entity(phrase, catalogue)
-            if resolved is None:
-                continue
-            dimension, label = resolved
-            excluded.setdefault(dimension, [])
-            if label not in excluded[dimension]:
-                excluded[dimension].append(label)
+    ambiguous_exclusions: list[str] = []
+
+    def overlaps(start: int, end: int) -> bool:
+        return any(start < e and s < end for s, e in remove)
+
+    def exclude(dimension: str, label: str, span: tuple[int, int]) -> None:
+        excluded.setdefault(dimension, [])
+        if label not in excluded[dimension]:
+            excluded[dimension].append(label)
+        remove.append(span)
+        evidence.append(f"exclusion:{dimension}")
+
+    def hint_before(start: int) -> str | None:
+        # "every region except X", "models other than X": the dimension is
+        # named right before the trigger. A lone noun ("study excluding X")
+        # names the scope of the question, not the excluded dimension.
+        before = original[:start]
+        word = (re.search(r"\b(?:every|each|any|all|other)\s+(\w+)\s*$", before, re.IGNORECASE)
+                or re.search(r"\b(models|regions|scenarios|studies|variables|countries)\s*$", before, re.IGNORECASE))
+        return _DIMENSION_WORDS.get(word.group(1).casefold()) if word else None
+
+    _LIST_JOIN = re.compile(r"^\s*(?:,\s*(?:and\s+|or\s+)?|(?:and|or|nor)\s+)", re.IGNORECASE)
+
+    def continue_list(phrase: str, resolved, base: int, trigger_start: int) -> None:
+        """Further labels joined by "and"/"or"/"," after the first one."""
+        phrase = original[base:]
+        end = resolved[2]
+        while True:
+            join = _LIST_JOIN.match(phrase[end:])
+            if not join:
+                return
+            nxt = resolve_excluded_label(phrase[end + join.end():], catalogue, resolved[0])
+            if nxt is None or nxt[0] == "ambiguous":
+                other = resolve_excluded_label(phrase[end + join.end():], catalogue)
+                if other is not None and other[0] != "ambiguous" and re.match(r"\s*(?:[.,;:?!]|$)", phrase[end + join.end() + other[2]:]):
+                    # "excluding GCAM and World": a second dimension closing the
+                    # clause may or may not be excluded too.
+                    ambiguous_exclusions.append(other[1])
+                    remove.append((trigger_start, base + end + join.end() + other[2]))
+                return
+            new_end = end + join.end() + nxt[2]
+            exclude(nxt[0], nxt[1], (trigger_start, base + new_end))
+            end = new_end
+
+    for match in _SET_ASIDE.finditer(original):
+        if overlaps(*match.span()):
+            continue
+        phrase = match.group("x")
+        if _PRONOUN.match(phrase.strip()):
+            carry = "reset"
             remove.append(match.span())
-            evidence.append(f"exclusion:{dimension}")
+            evidence.append("exclusion:previous")
+            continue
+        resolved = resolve_excluded_label(phrase, catalogue)
+        if resolved is None:
+            if _looks_like_a_name(phrase):
+                ambiguous_exclusions.append(phrase.strip())
+                remove.append(match.span())
+            continue
+        if resolved[0] == "ambiguous":
+            ambiguous_exclusions.append(resolved[1])
+            remove.append(match.span())
+            continue
+        exclude(resolved[0], resolved[1], match.span())
+        continue_list(phrase, resolved, match.start("x"), match.start())
+
+    for match in _EXCLUSION_TRIGGER.finditer(original):
+        if overlaps(*match.span()):
+            continue
+        trigger, phrase = match.group("trigger"), match.group("x")
+        weak = bool(_WEAK_TRIGGER.match(trigger))
+        head = re.split(r"\s+(?:and|but|then|so|while|to)\b", phrase, maxsplit=1)[0].strip()
+        if _PRONOUN.match(head):
+            if re.match(r"(?:ignor|disregard|exclud|leav|set|put|lay)", trigger, re.IGNORECASE):
+                carry = "reset"
+                remove.append((match.start(), match.start("x") + len(head)))
+                evidence.append("exclusion:previous")
+            continue
+        resolved = resolve_excluded_label(phrase, catalogue, hint_before(match.start()))
+        if resolved is None:
+            # "greenhouse gases other than CO2" defines a quantity: an
+            # unidentified phrase after a plain noun is not an exclusion.
+            noun = re.search(r"([A-Za-z]+)\s*$", original[:match.start()])
+            defines = bool(re.match(r"(?:other\s+than|apart\s+from|except)", trigger, re.IGNORECASE)
+                           and noun and noun.group(1).casefold() not in _DIMENSION_WORDS
+                           and noun.group(1).casefold() not in {"all", "every", "any", "each", "and", "but", "or"})
+            if not weak and not defines and _looks_like_a_name(phrase):
+                ambiguous_exclusions.append(head)
+                remove.append((match.start(), match.start("x") + len(head)))
+            continue
+        span = (match.start(), match.start("x") + resolved[2])
+        if resolved[0] == "ambiguous":
+            ambiguous_exclusions.append(resolved[1])
+            remove.append(span)
+            continue
+        exclude(resolved[0], resolved[1], span)
+        continue_list(phrase, resolved, match.start("x"), match.start())
 
     # Grouping ("keep the models separate") is an output instruction.
     grouping: list[str] = []
@@ -423,7 +647,7 @@ def interpret_turn(
     # Scope typed in this turn (exact labels first; an alias is not exact).
     scope: dict[str, ScopeValue] = {}
     taken: list[tuple[int, int]] = []
-    ambiguities: list[str] = []
+    ambiguities: list[str] = ["exclusion"] if ambiguous_exclusions else []
 
     workspaces = typed_workspaces(routed, catalogue.workspaces)
     taken += [span for _, span in workspaces]
@@ -559,6 +783,7 @@ def interpret_turn(
         unresolved=unresolved,
         ambiguities=tuple(ambiguities),
         evidence=tuple(evidence),
+        unresolved_exclusions=tuple(dict.fromkeys(ambiguous_exclusions)),
     )
 
 

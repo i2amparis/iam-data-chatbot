@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import dataclasses
 import re
 from dataclasses import replace
 from typing import Dict, Any, List, Tuple, Optional
@@ -42,7 +43,11 @@ from canonical_aliases import (
     preferred_variable_from_query,
     scenario_family_members,
     exact_scenario_scope,
+    exact_family_labels,
+    exact_catalogue_variables_in_query,
     scenario_in_family,
+    specific_variable_request,
+    SPECIFIC_VARIABLE_NOTES,
 )
 from link_router import (
     _navigation_syntax,
@@ -66,6 +71,7 @@ from scientific_binding import Binding, scientific_request, bind_scientific_reso
 from scientific_calculation import calculate_scientific, calculation_message, scientific_metadata
 from natural_scientific import NaturalScientific, natural_scientific
 from answer_fulfilment import safe_assess
+from exclusion_guard import ExclusionGuard, excluded_view
 from turn_intent import EXPLAIN, RETRIEVE, TurnCatalogue, TurnIntent, current_turn_intent, safe_interpret, turn_intent_scope
 from canonical_identity import (
     cache_identity,
@@ -5824,24 +5830,36 @@ class MultiAgentManager:
         self._persist_last_entities(scope, response)
         return self._append_relevant_links(response, query, self.last_entities, "data_query")
 
+    _FILLER = re.compile(r"\b(?:now|please|also|and|then|ok(?:ay)?|instead|just|too|so|well)\b|[^\w|]+",
+                         re.IGNORECASE)
+
+    def _refers_to_previous_result(self, intent: TurnIntent) -> bool:
+        """A turn that only states an exclusion ("Now leave GCAM aside.") or
+        asks for the previous result again ("show the same for the other
+        models"), rather than naming its own quantity."""
+        if not self._FILLER.sub(" ", intent.routed_text or "").strip():
+            return True
+        variable = intent.scope.get("variable")
+        return variable is not None and getattr(variable, "source", None) == "inherited"
+
     def _model_exclusion_needs_model(self, intent: TurnIntent) -> str:
-        """An excluded model is never selected: name the family left aside and
-        the other models of the previous result, and retrieve nothing."""
+        """A follow-up that only leaves a model aside: name the labels left
+        aside and the other models of the previous result; retrieve nothing."""
         self.last_links = []
-        runtime_models = sorted(self._turn_catalogue().models, key=str.casefold)
-        left_aside: list[str] = []
-        for label in intent.excluded.get("model", ()):
-            members = sorted(resolve_model_family_members(label, runtime_models) or [], key=str.casefold)
-            left_aside.extend(m for m in [label, *members] if m not in left_aside)
-        excluded = {m.casefold() for m in left_aside}
+        self._conversation().response_scope_override = {}
+        guard = self.__dict__.get("_turn_guard") or ExclusionGuard(
+            {"model": intent.excluded.get("model", ())}, (self.shared_resources or {}).get("ts") or [])
+        requested = list(intent.excluded.get("model", ()))
+        covered = sorted(guard.labels.get("model", ()), key=str.casefold)
+        left_aside = requested + [m for m in covered if m not in requested]
         remaining = [
             m for m in (getattr(self, "last_result_models", None) or [])
-            if m.casefold() not in excluded and not intent.is_excluded("model", m)
+            if not guard.label_excluded("model", m)
         ]
         shown = ", ".join(f"`{m}`" for m in left_aside)
         lines = [
-            f"Left aside as requested: model {shown}. No values were retrieved: the data path cannot "
-            "leave out one model family on its own, so a table here could still contain the model you excluded."
+            f"Left aside as requested: model {shown}. This message names nothing else to show, "
+            "so no values were retrieved."
         ]
         if remaining:
             scope = dict(self.last_entities or {})
@@ -5858,6 +5876,46 @@ class MultiAgentManager:
             lines.append("Name the model whose values you want to see.")
         self._record_route_decision("data_query", 0.95, "deterministic", "model exclusion needs a named model")
         return "\n\n".join(lines)
+
+    def _specific_variable_answer(self, intent: TurnIntent, query: str) -> Optional[str]:
+        """Clarify (or report as missing) a specific quantity that one catalogue
+        variable does not settle; None when the wording names none."""
+        variables = self._turn_catalogue().variables
+        text = intent.routed_text or query
+        if not variables or exact_catalogue_variables_in_query(text, variables, structured_only=True):
+            return None
+        specific = specific_variable_request(text, variables)
+        if specific is None or len(specific.choices) == 1:
+            return None
+        self.last_links = []
+        self._conversation().response_scope_override = {}
+        wording = specific.wording.strip()
+        if not specific.choices:
+            self.clarification_context = None
+            self._record_route_decision("data_query", 1.0, "deterministic", "specific variable not reported")
+            return (
+                f"The quantity you named (`{wording}`) is not reported as its own variable in the loaded "
+                "IAM PARIS data. No broader or related variable was substituted. Name a catalogue variable "
+                "to see its values, or ask `list variables`."
+            )
+        options = "\n".join(
+            f"{number}. `{name}` ({SPECIFIC_VARIABLE_NOTES.get(name, 'catalogue variable')})"
+            for number, name in enumerate(specific.choices, start=1)
+        )
+        prompt = (
+            f"`{wording}` can refer to distinct reported quantities, and I will not assume one of them.\n\n"
+            f"Choose the variable:\n{options}\n\nReply with a number (1-{len(specific.choices)})."
+        )
+        entities: Dict[str, Any] = {"action": "query"}
+        for dimension in ("region", "workspace_code", "model", "scenario"):
+            value = intent.typed(dimension)
+            if value is not None:
+                entities[dimension] = value.value
+        if intent.years:
+            entities["start_year"], entities["end_year"] = intent.years[0], intent.years[-1]
+        self._record_route_decision("data_query", 1.0, "deterministic", "specific variable needs a choice")
+        self._update_clarification_context("data_query", query, prompt, entities)
+        return prompt
 
     def _exact_scenario_needs_variable(self, scenario: str) -> str:
         """Clarification for an exact scenario named without a variable."""
@@ -5924,9 +5982,10 @@ class MultiAgentManager:
         own_subject = bool(named or intent.excluded or intent.carry == "reset")
         notes = []
         if intent.excluded:
-            notes.append("Left aside as requested: " + "; ".join(
-                f"{dim.replace('_code', '')} " + ", ".join(f"`{v}`" for v in values)
-                for dim, values in intent.excluded.items()) + ".")
+            # The guard of this turn: built on all records, before filtering.
+            guard = self.__dict__.get("_turn_guard") or ExclusionGuard(
+                intent.excluded, (self.shared_resources or {}).get("ts") or [])
+            notes.append("Left aside as requested: " + self._excluded_labels_text(guard) + ".")
 
         def done(answer: str, reason: str, *, confidence: float = 1.0, source: str = "deterministic",
                  clear_pending: bool = True) -> str:
@@ -8894,7 +8953,17 @@ class MultiAgentManager:
         records = (getattr(self, "shared_resources", None) or {}).get("ts")
         scenarios = distinct_values(records, "scenario") if isinstance(records, list) else ()
         # One typed interpretation of this turn (see turn_intent).
+        try:
+            self.__dict__["_pending_before_turn"] = bool(self.clarification_context)
+        except Exception:
+            self.__dict__["_pending_before_turn"] = False
         intent = self._interpret_turn(query)
+        self.response_resources = None
+        self.stated_exclusions = dict(intent.excluded) if intent is not None else {}
+        if intent is not None:
+            # Exclusions of the conversation apply to its follow-ups and to the
+            # reply to a clarification; a reset or a new topic drops them.
+            intent = self._with_carried_exclusions(intent)
         self.last_turn_intent = intent
         if intent is not None:
             self.logger.debug("turn intent: %s", intent.summary())
@@ -8902,20 +8971,211 @@ class MultiAgentManager:
         if intent is not None:
             # Explicit user constraints precede inferred context.
             self._apply_turn_constraints(intent)
-            if (intent.excluded or intent.carry == "reset" or intent.grouping) and intent.routed_text:
+            if (self.stated_exclusions or intent.unresolved_exclusions or intent.carry == "reset"
+                    or intent.grouping) and intent.routed_text:
                 # The existing parsers never see the excluded entity, the
                 # reset preamble ("Now a separate question:") or an output
                 # instruction ("keep the models separate") as scope.
                 routed_query = intent.routed_text
+        guard = None
+        if intent is not None and intent.excluded:
+            guard = ExclusionGuard(intent.excluded, (self.shared_resources or {}).get("ts") or [],
+                                   exact_scenarios=exact_family_labels(str(query or ""), scenarios))
+        self.__dict__["_turn_guard"] = guard
         try:
             # A scenario code typed verbatim ("scenario Baseline") is matched
             # exactly for the whole turn; family wording keeps the family.
             with exact_scenario_scope(str(query or ""), scenarios, user_turn=True), turn_intent_scope(intent):
-                answer = self._route_query_turn(routed_query, history)
+                if guard:
+                    answer = self._route_with_exclusions(guard, routed_query, history)
+                else:
+                    answer = self._route_query_turn(routed_query, history)
         finally:
             TURN_ANALYSIS_INTENT.reset(token)
+        if guard:
+            answer = self._enforce_exclusions(guard, answer)
+        elif getattr(self, "dropped_exclusions", None) and isinstance(answer, str):
+            dropped = "; ".join(f"{dim.replace('_code', '')} " + ", ".join(f"`{v}`" for v in values)
+                                for dim, values in self.dropped_exclusions.items())
+            answer = (answer.rstrip() + f"\n\nThis is read as a new question, so the earlier exclusion "
+                      f"({dropped}) is not applied. Say \"excluding ...\" again to leave it out.")
+        self.carried_exclusions = {k: tuple(v) for k, v in (intent.excluded if intent is not None else {}).items()}
         self._assess_fulfilment(intent, answer)
         return answer
+
+    # --- explicit exclusions ---------------------------------------------------
+
+    def _with_carried_exclusions(self, intent: TurnIntent) -> TurnIntent:
+        """This turn's exclusions plus those of the conversation it continues."""
+        carried = dict(getattr(self, "carried_exclusions", None) or {})
+        self.dropped_exclusions = {}
+        if intent.carry == "reset" or not carried:
+            return intent
+        answering = bool(self.__dict__.get("_pending_before_turn"))
+        inherits = any(getattr(v, "source", None) == "inherited" for v in intent.scope.values())
+        if not (intent.carry == "continue" or answering or inherits):
+            # A self-contained new question: the earlier exclusion is not
+            # applied, and the answer says so.
+            self.dropped_exclusions = carried
+            return intent
+        merged: dict[str, list[str]] = {}
+        for dimension, values in carried.items():
+            typed = intent.typed(dimension)
+            for value in values:
+                # A value the user names again is asked for, not left aside.
+                if typed is not None and str(typed.value).casefold() == str(value).casefold():
+                    continue
+                merged.setdefault(dimension, [])
+                if value not in merged[dimension]:
+                    merged[dimension].append(value)
+        for dimension, values in intent.excluded.items():
+            merged.setdefault(dimension, [])
+            merged[dimension].extend(v for v in values if v not in merged[dimension])
+        return dataclasses.replace(intent, excluded={k: tuple(v) for k, v in merged.items() if v})
+
+    def _route_with_exclusions(self, guard: ExclusionGuard, query: str, history) -> str:
+        """Route the turn on resources from which every excluded record is
+        removed: scope resolution, retrieval and calculation never see them."""
+        full = self.shared_resources
+        view = excluded_view(full, guard)
+        agents = list((getattr(self, "agents", None) or {}).values())
+        previous = [(agent, getattr(agent, "resources", None)) for agent in agents]
+        self.shared_resources = view
+        for agent in agents:
+            if hasattr(agent, "resources"):
+                agent.resources = view
+        try:
+            return self._route_query_turn(query, history)
+        finally:
+            self.shared_resources = full
+            for agent, resources in previous:
+                if resources is not None:
+                    agent.resources = resources
+            # Provenance of this response is counted on the same records.
+            self.response_resources = view
+
+    _EXCLUSION_UNVERIFIED = (
+        "You asked to leave out {left}. I could not verify that the answer excludes it: {detail}. "
+        "To avoid returning or calculating with excluded data, no values are shown. "
+        "Please name the model, region, scenario or study you want instead."
+    )
+
+    def _enforce_exclusions(self, guard: ExclusionGuard, answer: Any) -> Any:
+        """The final check: nothing selected, calculated or presented by this
+        turn may carry an excluded label. A violation never reaches the user
+        as a data answer."""
+        if not isinstance(answer, str):
+            return answer
+        found: list[tuple[str, str]] = []
+        try:
+            entities = dict(self.response_entities() or {})
+        except Exception:
+            entities = {}
+        found.extend(guard.scope_violations(entities))
+        scientific = (getattr(self, "last_route_decision", {}) or {}).get("scientific") or {}
+        identities = []
+        if isinstance(scientific, dict):
+            identities.append(scientific.get("resolved_source_identity"))
+            for run in scientific.get("runs") or []:
+                if isinstance(run, dict):
+                    identities.append(run.get("resolved_source_identity") or run)
+        for identity in identities:
+            if isinstance(identity, dict):
+                found.extend(guard.scope_violations(identity))
+        found.extend(guard.text_violations(answer))
+        if not found:
+            reason = str((getattr(self, "last_route_decision", {}) or {}).get("reason") or "")
+            if "Left aside as requested" in answer or reason in self._NO_VALUE_EXCLUSION_ROUTES:
+                return answer
+            return answer.rstrip() + "\n\n" + self._exclusion_note(guard)
+        dimension, label = found[0]
+        self.logger.warning("Exclusion violation blocked: %s", dimension)
+        left = "; ".join(
+            f"{dim.replace('_code', '')} " + ", ".join(f"`{v}`" for v in values)
+            for dim, values in guard.requested.items())
+        detail = f"the selected results still include {dimension.replace('_code', '')} `{label}`"
+        self.last_links = []
+        self._conversation().response_scope_override = {}
+        self.clarification_context = None
+        self._record_route_decision("data_query", 1.0, "deterministic", "exclusion could not be verified; nothing returned")
+        return self._EXCLUSION_UNVERIFIED.format(left=left, detail=detail)
+
+    _NO_VALUE_EXCLUSION_ROUTES = frozenset({
+        "exclusion needs clarification", "component exclusion unsupported",
+        "excluded region needs a region", "model exclusion needs a named model",
+    })
+
+    @staticmethod
+    def _excluded_labels_text(guard: ExclusionGuard) -> str:
+        parts = []
+        for dimension, values in guard.requested.items():
+            covered = sorted(set(guard.labels.get(dimension, ())) - set(values), key=str.casefold)
+            text = f"{dimension.replace('_code', '')} " + ", ".join(f"`{v}`" for v in values)
+            if covered:
+                text += " (also covering " + ", ".join(f"`{c}`" for c in covered) + ")"
+            parts.append(text)
+        return "; ".join(parts)
+
+    @classmethod
+    def _exclusion_note(cls, guard: ExclusionGuard) -> str:
+        """The exclusion applied to this answer, with the labels it covered."""
+        return ("Left aside as requested: " + cls._excluded_labels_text(guard)
+                + ". Records with these labels were removed before retrieval and calculation.")
+
+    def _exclusion_needs_clarification(self, intent: TurnIntent) -> Optional[str]:
+        """An exclusion whose label is not identified: nothing is retrieved."""
+        if "exclusion" not in intent.ambiguities:
+            return None
+        self.last_links = []
+        self._conversation().response_scope_override = {}
+        self.clarification_context = None
+        names = ", ".join(f"`{name}`" for name in intent.unresolved_exclusions) or "what you asked to leave out"
+        self._record_route_decision("data_query", 1.0, "deterministic", "exclusion needs clarification")
+        return (
+            f"You asked to leave out {names}, but I could not tell exactly what is meant to be left out "
+            "(one model, model family, region, scenario or study in the loaded results). To avoid returning data "
+            "that you meant to exclude, nothing was retrieved.\n\nPlease name what to leave out exactly, for example "
+            "\"excluding model GCAM\" or \"excluding region World\"."
+        )
+
+    def _excluded_region_needs_region(self, intent: TurnIntent) -> Optional[str]:
+        """A region left aside with no region to show: the data path would
+        otherwise fall back to a default region. Ask which one to show."""
+        if not intent.excluded.get("region") or intent.scope.get("region") is not None:
+            return None
+        if intent.operation in (EXPLAIN, "enumerate", "existence"):
+            return None
+        self.last_links = []
+        self._conversation().response_scope_override = {}
+        self.clarification_context = None
+        left = ", ".join(f"`{r}`" for r in intent.excluded["region"])
+        self._record_route_decision("data_query", 1.0, "deterministic", "excluded region needs a region")
+        return (
+            f"Left aside as requested: region {left}. You did not name a region to show instead, and I do not "
+            "pick one for you, so no values were retrieved.\n\nName the region or regions you want, for example "
+            "\"for EU\" or \"for China and India\", or ask \"which regions report this variable?\"."
+        )
+
+    def _component_exclusion_unsupported(self, intent: TurnIntent) -> Optional[str]:
+        """Excluding a component from a reported aggregate would need a
+        subtraction the data path does not make; it is not approximated."""
+        typed = intent.typed("variable")
+        if typed is None:
+            return None
+        total = str(typed.value)
+        parts = [v for v in intent.excluded.get("variable", ()) if str(v).startswith(total + "|")]
+        if not parts:
+            return None
+        self.last_links = []
+        self._conversation().response_scope_override = {}
+        self.clarification_context = None
+        self._record_route_decision("data_query", 1.0, "deterministic", "component exclusion unsupported")
+        shown = ", ".join(f"`{p}`" for p in parts)
+        return (
+            f"`{total}` is a reported total that includes {shown}. Leaving a component out of a reported total "
+            "would require subtracting it, which I do not do: the result would not be a reported value. "
+            f"No values were returned. You can ask for `{total}` and {shown} separately."
+        )
 
     def _assess_fulfilment(self, intent: Optional[TurnIntent], answer: Any) -> None:
         """Diagnostic only: compare the requested operation with the delivered
@@ -8999,9 +9259,22 @@ class MultiAgentManager:
         intent = current_turn_intent()
         if intent is not None and intent.operation == EXPLAIN:
             return self._explanation_answer(intent, history)
-        # A model left aside without naming the model to show: the data path
-        # cannot leave out one model family, so no values are retrieved.
-        if intent is not None and intent.excluded.get("model") and intent.typed("model") is None:
+        if intent is not None:
+            unclear = self._exclusion_needs_clarification(intent)
+            if unclear is not None:
+                return unclear
+            component = self._component_exclusion_unsupported(intent)
+            if component is not None:
+                return component
+            region_left = self._excluded_region_needs_region(intent)
+            if region_left is not None:
+                return region_left
+        # A model left aside in a follow-up that names nothing else ("leave
+        # GCAM aside"): name the other models; retrieve nothing.
+        if (
+            intent is not None and (getattr(self, "stated_exclusions", None) or {}).get("model")
+            and intent.typed("model") is None and self._refers_to_previous_result(intent)
+        ):
             return self._model_exclusion_needs_model(intent)
         # Results of an exactly named scenario, without a variable: ask for the
         # variable; never widen the scenario to its family.
@@ -9013,6 +9286,15 @@ class MultiAgentManager:
             and exact_scenario is not None and exact_scenario.exact
         ):
             return self._exact_scenario_needs_variable(exact_scenario.value)
+
+        # A wording that names a specific quantity the catalogue reports in
+        # several distinct forms ("carbon capture and storage") is asked about;
+        # one it does not report is said to be missing. No broader or related
+        # variable is substituted.
+        if intent is not None:
+            specific = self._specific_variable_answer(intent, query)
+            if specific is not None:
+                return specific
 
         # Exact availability precedes translation, intent splitting and classifier routing.
         availability = None if _values_requested() else route_availability(

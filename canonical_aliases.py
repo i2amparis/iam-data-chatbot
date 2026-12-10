@@ -1,6 +1,7 @@
 from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from difflib import SequenceMatcher
 from functools import lru_cache
 import math
@@ -133,8 +134,9 @@ VARIABLE_ALIASES: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
     # for that sector when a dataset does not report the CO2 slice.
     (("land use emissions", "land-use emissions", "land use co2 emissions",
       "land-use co2 emissions", "co2 emissions from land use", "afolu emissions",
-      "emissions from land use", "land use change emissions"),
+      "emissions from land use"),
      ("Emissions|CO2|AFOLU", "Emissions|Kyoto Gases|AFOLU")),
+    # "land-use change" names its own variable: see specific_variable_request.
     (("power sector co2 emissions", "power-sector co2 emissions",
       "electricity sector co2 emissions", "co2 emissions from power generation"),
      ("Emissions|CO2|Energy|Supply|Electricity",)),
@@ -154,8 +156,7 @@ VARIABLE_ALIASES: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
       "buildings energy demand", "building energy demand", "energy demand in buildings",
       "energy use in buildings", "buildings energy use"),
      ("Final Energy|Residential & Commercial", "Final Energy|Residential and Commercial")),
-    (("carbon capture and storage", "carbon capture storage", "ccs deployment"),
-     ("Carbon Capture", "Carbon Sequestration|CCS")),
+    # "carbon capture and storage" is asked about: see specific_variable_request.
     (("carbon removal from biomass with ccs", "biomass carbon removal",
       "biomass with ccs", "beccs"),
      ("Carbon Sequestration|CCS|Biomass",)),
@@ -926,6 +927,116 @@ _REQUEST_INSTRUCTIONS = re.compile(
 )
 
 
+# --- Scientifically specific quantities ----------------------------------------
+# Some wordings name a quantity that is distinct from its broader parent, or
+# that the catalogue reports as several distinct quantities. The alias words
+# themselves carry the meaning here ("storage", "land-use change"), so they are
+# never dropped in favour of the parent, and a general wording that does not
+# settle the quantity is asked about rather than resolved to one of them.
+
+_OTHER_GASES = re.compile(r"\b(?:ch4|methane|n2o|nitrous|kyoto|ghg|greenhouse)\b", re.IGNORECASE)
+_CAPTURE_OTHER_ROUTES = re.compile(r"\b(?:beccs|biomass|bioenergy|direct\s+air|dac|daccs)\b", re.IGNORECASE)
+_INVESTMENT = re.compile(r"\binvest\w*\b", re.IGNORECASE)
+_GEOLOGICAL_STORAGE = re.compile(r"\bgeological(?:ly)?\s+(?:storage|stored)\b", re.IGNORECASE)
+_CO2_STORAGE = re.compile(
+    r"\b(?:co2|carbon(?:\s+dioxide)?)\s+(?:(?:is|was|being|that\s+is|that\s+was)\s+)?"
+    r"(?:storage|stored|sequestration|sequestered)\b"
+    r"|\b(?:stored|sequestered)\s+(?:co2|carbon(?:\s+dioxide)?)\b"
+    r"|\b(?:storage|sequestration)\s+of\s+(?:co2|carbon(?:\s+dioxide)?)\b",
+    re.IGNORECASE,
+)
+_CCS_GENERAL = re.compile(
+    r"\bcarbon\s+capture\s*(?:and|&|\+|,)?\s*storage\b|\bcapture\s+and\s+storage\b"
+    r"|\bccs\s+deployment\b|\bdeployment\s+of\s+ccs\b",
+    re.IGNORECASE,
+)
+# "land use change" as a noun; in "emissions from land use change from 2030
+# to 2050" the word "change" is the verb of the question.
+_LAND_USE_CHANGE = re.compile(
+    r"\bland[\s-]+use[\s-]+change\b(?!\s+(?:from|between|over|since|by)\s+(?:the\s+)?(?:year\s+)?(?:19|20|21)\d\d)"
+    r"|\blulucf\b", re.IGNORECASE)
+_POWER_SECTOR_EMISSIONS = re.compile(
+    r"\b(?:emissions?|co2|carbon\s+dioxide)\b[^.?!]{0,40}?\b(?:from|of|in|by)\s+(?:the\s+)?"
+    r"(?:power|electricity)\s+(?:generation|sector|production|plants?|supply)\b"
+    r"|\b(?:power|electricity)[\s-]+(?:generation|sector|production)\s+"
+    r"(?:co2\s+|carbon\s+(?:dioxide\s+)?)?emissions?\b",
+    re.IGNORECASE,
+)
+
+# A wording right after these words is set aside, not asked for.
+_SET_ASIDE_BEFORE = re.compile(
+    r"\b(?:not(?:\s+(?:just|only|including|the))?|rather\s+than|instead\s+of|other\s+than|excluding|except"
+    r"(?:\s+for)?|without|apart\s+from)\s+(?:the\s+|any\s+)?$", re.IGNORECASE)
+_SET_ASIDE_PHRASE = re.compile(
+    r"\b(?:not\s+(?:just|only)|rather\s+than|instead\s+of)\s+[^,.;:?!]{1,60}", re.IGNORECASE)
+STORAGE_VARIABLES = ("Carbon Capture|Geological Storage", "Carbon Sequestration|CCS")
+CCS_VARIABLES = ("Carbon Capture", "Carbon Capture|Geological Storage", "Carbon Sequestration|CCS")
+LAND_USE_CHANGE_VARIABLES = ("Emissions|CO2|AFOLU|Land|Land Use and Land-Use Change", "Emissions|CO2|LULUCF")
+POWER_SECTOR_CO2 = "Emissions|CO2|Energy|Supply|Electricity"
+
+# Short descriptions shown when a general wording is asked about.
+SPECIFIC_VARIABLE_NOTES = {
+    "Carbon Capture": "total CO2 captured, including CO2 that is used rather than stored",
+    "Carbon Capture|Geological Storage": "CO2 placed in geological storage",
+    "Carbon Sequestration|CCS": "CO2 captured and stored through CCS",
+    "Emissions|CO2|AFOLU|Land|Land Use and Land-Use Change": "CO2 from land use and land-use change",
+    "Emissions|CO2|LULUCF": "CO2 from land use, land-use change and forestry",
+}
+
+
+@dataclass(frozen=True)
+class SpecificVariable:
+    """A wording that names a specific quantity.
+
+    ``choices`` are the catalogue variables it allows, in order. One choice is
+    resolved directly; several are asked about; none means the requested
+    quantity is not reported, and nothing broader is substituted.
+    """
+    wording: str
+    choices: tuple[str, ...]
+
+
+def specific_variable_request(query: str, available_variables: Iterable[str]) -> SpecificVariable | None:
+    """The specific quantity a wording names, or None when it names none."""
+    q = str(query or "")
+    available = {str(v) for v in available_variables or []}
+
+    def present(names) -> tuple[str, ...]:
+        return tuple(name for name in names if name in available)
+
+    def named(pattern) -> str | None:
+        """The first wording the user asks for, not one set aside ("not just
+        land-use change", "rather than geological storage")."""
+        for match in pattern.finditer(q):
+            if not _SET_ASIDE_BEFORE.search(q[:match.start()]):
+                return match.group(0)
+        return None
+
+    power = named(_POWER_SECTOR_EMISSIONS)
+    if power and not _OTHER_GASES.search(q):
+        # CO2 from power generation is an emissions quantity: never the
+        # electricity generated (Secondary Energy|Electricity, EJ/yr).
+        return SpecificVariable(power, present((POWER_SECTOR_CO2,)))
+    land_use_change = named(_LAND_USE_CHANGE)
+    if land_use_change and not _OTHER_GASES.search(q):
+        return SpecificVariable(land_use_change, present(LAND_USE_CHANGE_VARIABLES))
+    if _INVESTMENT.search(q):
+        return None  # "CO2 transport and storage" investment is a cost variable
+    geological = named(_GEOLOGICAL_STORAGE)
+    if geological:
+        # Refined by the remaining words ("from biomass" -> ...|Biomass).
+        return SpecificVariable(geological, present(STORAGE_VARIABLES[:1]))
+    storage = named(_CO2_STORAGE)
+    if storage:
+        return SpecificVariable(storage, present(STORAGE_VARIABLES))
+    if _CAPTURE_OTHER_ROUTES.search(q):
+        return None  # BECCS and direct air capture keep their own aliases
+    general = named(_CCS_GENERAL)
+    if general:
+        return SpecificVariable(general, present(CCS_VARIABLES))
+    return None
+
+
 def preferred_variable_from_query(query: str, available_variables: Iterable[str]) -> str | None:
     q = str(query or "")
     available = set(available_variables or [])
@@ -936,6 +1047,17 @@ def preferred_variable_from_query(query: str, available_variables: Iterable[str]
     verbatim = exact_catalogue_variables_in_query(q, available, structured_only=True)
     if verbatim:
         return _explicit_refinement(q, verbatim[0], available)
+    # Words the user sets aside ("not just land-use change", "rather than
+    # storage") name no part of the requested variable.
+    q = _SET_ASIDE_PHRASE.sub(" ", q)
+    # A specific quantity ("geological storage", "land-use change", "CO2 from
+    # power generation") keeps its qualifier: one allowed variable is used,
+    # otherwise nothing is chosen here (the caller asks or says it is missing).
+    specific = specific_variable_request(q, available)
+    if specific is not None:
+        if len(specific.choices) == 1:
+            return _explicit_refinement(q.replace(specific.wording, " "), specific.choices[0], available)
+        return None
     if re.search(r"\bper\s+capita\b", q, re.IGNORECASE):
         # A normalization qualifier cannot be satisfied by a total series.
         # Restrict aliases/refinement to catalogue variables carrying it.

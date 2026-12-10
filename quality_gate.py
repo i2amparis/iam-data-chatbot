@@ -74,10 +74,12 @@ UNIT_TEST_MODULES = [
     "test_natural_scientific_queries.py",
     "test_turn_intent.py",
     "test_answer_fulfilment.py",
+    "test_release_blockers.py",
 ]
 
 REAL_DATA_TEST_MODULES = ["test_golden_real_data.py", "test_identity_real_data.py",
-                          "test_natural_scientific_real_data.py", "test_turn_intent_real_data.py"]
+                          "test_natural_scientific_real_data.py", "test_turn_intent_real_data.py",
+                          "test_release_blockers_real_data.py"]
 
 
 @dataclass

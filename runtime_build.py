@@ -13,7 +13,8 @@ Manifests:
   natural-language front end of the scientific engine. v5 adds
   ``turn_intent.py``, the typed interpretation of each user turn. v6 adds
   ``answer_fulfilment.py``, the diagnostic comparison of the requested operation
-  with the delivered response.
+  with the delivered response. v7 adds ``exclusion_guard.py``, the enforcement
+  of explicit exclusions on the records a turn may use.
 - Discovery API v1 (``/api/v1/capabilities``): manifest v2, unchanged. Discovery
   does not execute the scientific modules; its digest stays comparable.
 """
@@ -32,10 +33,10 @@ SCIENTIFIC_FILES = ('canonical_identity.py', 'record_labels.py', 'runtime_contex
                     'scientific_binding.py', 'scientific_calculation.py', 'scientific_intent.py',
                     'model_availability.py', 'data_metadata.py', 'simple_plotter.py',
                     'natural_scientific.py', 'turn_intent.py', 'answer_fulfilment.py',
-                    'config/model_identity_map.json')
+                    'exclusion_guard.py', 'config/model_identity_map.json')
 
 FILES = LEGACY_V1_FILES + SCIENTIFIC_FILES
-QUERY_MANIFEST_VERSION = 6
+QUERY_MANIFEST_VERSION = 7
 
 
 def _fingerprint(root, files, version):
